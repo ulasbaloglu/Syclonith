@@ -2261,8 +2261,13 @@ struct test_glu_split : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
     int v; // view (1 : non-contiguous a)
+    float situ_beta;
+    float situ_linear_beta;
 
     std::string vars() override {
+        if (op == GGML_GLU_OP_SITU) {
+            return VARS_TO_STR5(type, ne_a, v, situ_beta, situ_linear_beta) + ",split";
+        }
         return VARS_TO_STR3(type, ne_a, v) + ",split";
     }
 
@@ -2278,8 +2283,8 @@ struct test_glu_split : public test_case {
     test_glu_split(ggml_glu_op op,
             ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {128, 2, 2, 2},
-            int v = 0)
-        : op(op), type(type), ne_a(ne_a), v(v) {}
+            int v = 0, float situ_beta = 4.0f, float situ_linear_beta = 25.0f)
+        : op(op), type(type), ne_a(ne_a), v(v), situ_beta(situ_beta), situ_linear_beta(situ_linear_beta) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -2298,7 +2303,7 @@ struct test_glu_split : public test_case {
             ggml_set_name(b, "b");
 
             b = ggml_view_4d(ctx, b, ne_a[0], ne_a[1], ne_a[2], ne_a[3], b->nb[1], b->nb[2], b->nb[3], 0);
-            ggml_set_name(a, "view_of_b");
+            ggml_set_name(b, "view_of_b");
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
             ggml_set_param(a);
@@ -2309,7 +2314,8 @@ struct test_glu_split : public test_case {
             ggml_set_name(b, "b");
         }
 
-        ggml_tensor * out = ggml_glu_split(ctx, a, b, op);
+        ggml_tensor * out = op == GGML_GLU_OP_SITU ?
+            ggml_situ_split(ctx, a, b, situ_beta, situ_linear_beta) : ggml_glu_split(ctx, a, b, op);
         ggml_set_name(out, "out");
 
         return out;
@@ -11535,9 +11541,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     continue;
                 }
 
-                for (bool swapped : {false, true}) {
-                    test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v, swapped));
-                    test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v, swapped));
+                if (op != GGML_GLU_OP_SITU) {
+                    for (bool swapped : {false, true}) {
+                        test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v, swapped));
+                        test_cases.emplace_back(new test_glu((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v, swapped));
+                    }
                 }
 
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v));
@@ -11545,6 +11553,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_glu_split(GGML_GLU_OP_SITU, GGML_TYPE_F32, { 128, 2, 2, 2 }, 0, 4.0f, 0.0f));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (int v : {0, 1}) {

@@ -3794,6 +3794,67 @@ static void ggml_compute_forward_swiglu_clamp(const ggml_compute_params * params
     }
 }
 
+template <typename T>
+static void ggml_compute_forward_situ_t(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const char * src0_data = (const char *) src0->data;
+    const char * src1_data = (const char *) src1->data;
+    const size_t src0_stride = src0->nb[1];
+    const size_t src1_stride = src1->nb[1];
+
+    GGML_ASSERT(src1 != nullptr);
+    GGML_ASSERT(ggml_is_contiguous_1(src0));
+    GGML_ASSERT(ggml_is_contiguous_1(src1));
+    GGML_ASSERT(ggml_is_contiguous_1(dst));
+    GGML_ASSERT(src0->type == src1->type);
+
+    const int nc = (int) src0->ne[0];
+    const int nr = ggml_nrows(src0);
+    GGML_ASSERT(dst->ne[0] == nc);
+    GGML_ASSERT(ggml_nrows(dst) == nr);
+
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float linear_beta = ggml_get_op_params_f32(dst, 3);
+    GGML_ASSERT(beta > 0.0f);
+    const float beta_inv = 1.0f / beta;
+    const float linear_beta_inv = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;
+
+    const int dr = (nr + params->nth - 1) / params->nth;
+    const int ir0 = dr * params->ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int i1 = ir0; i1 < ir1; ++i1) {
+        const T * gate = (const T *) (src0_data + i1 * src0_stride);
+        const T * up = (const T *) (src1_data + i1 * src1_stride);
+        T * out = (T *) ((char *) dst->data + i1 * dst->nb[1]);
+
+        for (int i0 = 0; i0 < nc; ++i0) {
+            const float g = type_conversion_table<T>::to_f32(gate[i0]);
+            const float u = type_conversion_table<T>::to_f32(up[i0]);
+            const float gate_act = beta * tanhf(g * beta_inv) * (1.0f / (1.0f + expf(-g)));
+            const float up_act = linear_beta > 0.0f ? linear_beta * tanhf(u * linear_beta_inv) : u;
+            out[i0] = type_conversion_table<T>::from_f32(gate_act * up_act);
+        }
+    }
+}
+
+static void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            ggml_compute_forward_situ_t<float>(params, dst);
+            break;
+        case GGML_TYPE_F16:
+            ggml_compute_forward_situ_t<ggml_fp16_t>(params, dst);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_compute_forward_situ_t<ggml_bf16_t>(params, dst);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
 // ggml_compute_forward_geglu_erf
 
 static void ggml_compute_forward_geglu_erf_f32(
@@ -10654,6 +10715,10 @@ void ggml_compute_forward_glu(
         case GGML_GLU_OP_SWIGLU_CLAMP:
             {
                 ggml_compute_forward_swiglu_clamp(params, dst);
+            } break;
+        case GGML_GLU_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, dst);
             } break;
         default:
             {
