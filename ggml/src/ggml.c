@@ -1114,9 +1114,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+    "REL_MASK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1231,9 +1232,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "rel_mask(table, idx, mask, sink)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3171,6 +3173,58 @@ struct ggml_tensor * ggml_situ_split(
     ggml_set_op_params_f32(result, 2, beta);
     ggml_set_op_params_f32(result, 3, linear_beta);
 
+    return result;
+}
+
+// ggml_rel_mask
+
+struct ggml_tensor * ggml_rel_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * idx,
+        struct ggml_tensor  * mask,
+        int                   h0,
+        int                   n_h) {
+    return ggml_rel_mask_sink(ctx, table, idx, mask, NULL, h0, n_h);
+}
+
+struct ggml_tensor * ggml_rel_mask_sink(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * idx,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * sink,
+        int                   h0,
+        int                   n_h) {
+    GGML_ASSERT(table != NULL && idx != NULL && mask != NULL);
+    GGML_ASSERT(table->type == GGML_TYPE_F32);
+    GGML_ASSERT(table->nb[0] % sizeof(float) == 0 && table->nb[1] % sizeof(float) == 0 && table->nb[2] % sizeof(float) == 0);
+    GGML_ASSERT(idx->type == GGML_TYPE_I32 && idx->nb[0] == sizeof(int32_t) && idx->nb[1] % sizeof(int32_t) == 0);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type) && mask->nb[1] % ggml_type_size(mask->type) == 0);
+
+    const int64_t n_kv = idx->ne[0];
+    const int64_t n_q  = idx->ne[1];
+    const int64_t n_rows = table->ne[1];
+
+    GGML_ASSERT(n_kv > 0 && n_q > 0 && n_rows > 0);
+    GGML_ASSERT(h0 >= 0 && n_h > 0 && h0 + n_h <= table->ne[0]);
+    GGML_ASSERT(table->ne[2] == n_q && table->ne[3] == 1);
+    GGML_ASSERT(idx->ne[2] == 1 && idx->ne[3] == 1);
+    GGML_ASSERT(mask->ne[0] == n_kv && mask->ne[1] == n_q && mask->ne[2] == 1 && mask->ne[3] == 1);
+    if (sink) {
+        GGML_ASSERT(sink->type == GGML_TYPE_F32 && sink->nb[0] == sizeof(float) && sink->nb[1] % sizeof(float) == 0);
+        GGML_ASSERT(sink->ne[0] == table->ne[0] && sink->ne[1] == n_q && sink->ne[2] == 1 && sink->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv, n_q, n_h);
+    ggml_set_op_params_i32(result, 0, h0);
+    ggml_set_op_params_i32(result, 1, n_h);
+    result->op     = GGML_OP_REL_MASK;
+    result->src[0] = table;
+    result->src[1] = idx;
+    result->src[2] = mask;
+    result->src[3] = sink;
     return result;
 }
 

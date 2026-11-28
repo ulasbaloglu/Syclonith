@@ -605,6 +605,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        // Inkling 2 relative-position attention mask fusion. Keep new ops appended.
+        GGML_OP_REL_MASK,
+
         GGML_OP_COUNT,
     };
 
@@ -1399,6 +1402,29 @@ extern "C" {
             struct ggml_tensor  * up,
             float                 beta,
             float                 linear_beta);
+
+    // Inkling 2 relative-position attention mask, fused to F16:
+    //   result[k, q, h] = mask[k, q] + table[h0 + h, clamp(idx[k, q]), q]
+    // table: F32 [n_head, n_rows, n_q] (arbitrary byte strides for its dimensions),
+    // idx: I32 [n_kv, n_q], mask: F16/F32 [n_kv, n_q], result: F16 [n_kv, n_q, n_h].
+    GGML_API struct ggml_tensor * ggml_rel_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            int                   h0,
+            int                   n_h);
+
+    // Same as ggml_rel_mask, additionally subtracting sink[h0 + h, q] before
+    // converting to F16. sink: optional F32 [n_head, n_q].
+    GGML_API struct ggml_tensor * ggml_rel_mask_sink(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * sink,
+            int                   h0,
+            int                   n_h);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(

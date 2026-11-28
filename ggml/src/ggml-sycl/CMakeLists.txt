@@ -23,8 +23,8 @@ ggml_add_backend_library(ggml-sycl
                          ../../include/ggml-sycl.h
                         )
 
-file(GLOB   GGML_HEADERS_SYCL "*.hpp")
-file(GLOB   GGML_SOURCES_SYCL "*.cpp")
+file(GLOB   GGML_HEADERS_SYCL CONFIGURE_DEPENDS "*.hpp")
+file(GLOB   GGML_SOURCES_SYCL CONFIGURE_DEPENDS "*.cpp")
 file(GLOB   SRCS "template-instances/fattn-tile*.cpp")
 list(APPEND GGML_SOURCES_SYCL ${SRCS})
 file(GLOB   SRCS "template-instances/fattn-vec*.cpp")

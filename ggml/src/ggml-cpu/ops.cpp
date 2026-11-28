@@ -3855,6 +3855,39 @@ static void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_t
     }
 }
 
+// ggml_compute_forward_rel_mask
+void ggml_compute_forward_rel_mask(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * table = dst->src[0];
+    const ggml_tensor * idx   = dst->src[1];
+    const ggml_tensor * mask  = dst->src[2];
+    const ggml_tensor * sink  = dst->src[3];
+
+    const int32_t h0 = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_kv = idx->ne[0];
+    const int64_t n_q = idx->ne[1];
+    const int64_t n_h = dst->ne[2];
+    const int64_t n_rows = table->ne[1];
+
+    for (int64_t row = params->ith; row < n_q*n_h; row += params->nth) {
+        const int64_t q = row % n_q;
+        const int64_t h = row / n_q;
+        const int32_t * ix = (const int32_t *) ((const char *) idx->data + q*idx->nb[1]);
+        const char * mr = (const char *) mask->data + q*mask->nb[1];
+        const char * tq = (const char *) table->data + (h0 + h)*table->nb[0] + q*table->nb[2];
+        const float sink_value = sink ? *(const float *) ((const char *) sink->data + (h0 + h)*sink->nb[0] + q*sink->nb[1]) : 0.0f;
+        ggml_fp16_t * out = (ggml_fp16_t *) ((char *) dst->data + q*dst->nb[1] + h*dst->nb[2]);
+
+        for (int64_t k = 0; k < n_kv; ++k) {
+            const int64_t r = std::min<int64_t>(std::max<int64_t>(ix[k], 0), n_rows - 1);
+            const float m = mask->type == GGML_TYPE_F16
+                ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mr)[k])
+                : ((const float *) mr)[k];
+            const float b = *(const float *) (tq + r*table->nb[1]);
+            out[k] = GGML_CPU_FP32_TO_FP16(m + (b - sink_value));
+        }
+    }
+}
+
 // ggml_compute_forward_geglu_erf
 
 static void ggml_compute_forward_geglu_erf_f32(

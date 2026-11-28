@@ -2890,8 +2890,8 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
-    // RPC has no capability negotiation for indexed FATTN metadata yet.
-    if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+    // RPC has no capability negotiation for these model-specific operations yet.
+    if (ggml_flash_attn_ext_has_indexed_bias(op) || op->op == GGML_OP_REL_MASK) {
         return false;
     }
     //TODO: call the remote backend and cache the results
