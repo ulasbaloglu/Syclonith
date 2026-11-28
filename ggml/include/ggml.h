@@ -2564,6 +2564,18 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // True when FLASH_ATTN_EXT carries an indexed relative-position bias table.
+    GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
+
+    // Add table[indices[key, query], head, query] to the F16 attention mask.
+    // table: F32 [n_bins, n_head_q, n_query_total]
+    // indices: I32 [n_kv, n_query_total], with queries flattened in stream order.
+    // Every index must be in [0, n_bins); callers may reserve a final sentinel bin.
+    GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * indices);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

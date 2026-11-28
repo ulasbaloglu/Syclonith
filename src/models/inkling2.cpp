@@ -287,8 +287,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         r = ggml_mul(ctx0, r, tau);
     }
     auto * mask = swa ? attn->get_kq_mask_swa() : attn->get_kq_mask();
-    const int64_t streams = mask->ne[3];
-    const int64_t n_kv = distances[swa]->ne[0];
     auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
 
     // Project relative features onto the bias table, then gather by query-to-cell distance.
@@ -299,9 +297,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // The dense mask is added after QK scaling in the non-flash path.
         table = ggml_scale(ctx0, table, sqrtf(hd));
     }
-    table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
-    auto * bias = ggml_get_rows(ctx0, table, distances[swa]);
-    bias = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, bias, nh, n_kv, n_tokens/streams, streams), 2, 0, 1, 3));
+    // The bias table remains compact. FATTN implementations that support indexed bias
+    // gather only the required bins; other backends materialize the dense mask in
+    // build_attn_mha() as a semantics-preserving fallback.
 
     // The sink is now represented in the bias; retain a zero-valued sink slot for softmax.
     // Reuse one zero tensor per head count across all attention layers in this graph.
@@ -311,13 +309,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     sinks = zero_sink;
 
-    // Flash attention requires an F16 mask; both paths consume the bias as part of the mask.
-    auto * kq_mask = ggml_cast(ctx0, mask, GGML_TYPE_F32);
-    kq_mask = ggml_add(ctx0, bias, kq_mask);
-    if (cparams.flash_attn) {
-        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
-    }
-    cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr, 1.0f/sqrtf(hd), il, kq_mask);
+    // Flash attention requires an F16 base mask. Relative-position bias is supplied
+    // separately so capable FATTN backends can index it without a dense intermediate.
+    // Keep the historical non-Flash path scaling above: softmax applies kq_scale
+    // to QK, while its additive mask is not scaled.
+    cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
+            1.0f/sqrtf(hd), il, mask, table, distances[swa], model.dev_layer(il));
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(l.wqkv_gate, inputs[0])));
     cur = convolve(build_lora_mm(l.wo, cur), l.attn_post_conv, nullptr, state, history, recr, 2*kv);
     if (ip % hparams.attn_res_block_size == 0) {

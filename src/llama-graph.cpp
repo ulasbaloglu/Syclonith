@@ -2986,7 +2986,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * bias_table,
+         ggml_tensor * bias_indices,
+         ggml_backend_dev_t indexed_bias_dev) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3000,6 +3003,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    auto dense_bias_mask = [&]() {
+        GGML_ASSERT(bias_table != nullptr && bias_indices != nullptr);
+
+        // get_rows indexes the second dimension, so put the bin dimension there:
+        // [n_bins, n_head_q, n_tokens] -> [n_head_q, n_bins, n_tokens].
+        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias_table, 1, 0, 2, 3));
+        ggml_tensor * bias = ggml_get_rows(ctx0, table, bias_indices);
+        bias = ggml_reshape_4d(ctx0, bias, q->ne[2], bias_indices->ne[0], q->ne[1], n_stream);
+        bias = ggml_cont(ctx0, ggml_permute(ctx0, bias, 2, 0, 1, 3));
+        cb(bias, "kq_b_indexed_fallback", il);
+
+        ggml_tensor * mask = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        mask = ggml_add(ctx0, bias, mask);
+        if (cparams.flash_attn) {
+            mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+        }
+        cb(mask, "kq_mask_rel_pos", il);
+        return mask;
+    };
 
     ggml_tensor * cur;
 
@@ -3029,6 +3052,22 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
+        if (bias_table) {
+            GGML_ASSERT(bias_indices != nullptr);
+            ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
+
+            // Only retain the indexed representation when the layer device explicitly
+            // accepts this FLASH_ATTN_EXT shape. Older backends, including this branch's
+            // SYCL kernels, must use the dense-mask fallback to preserve semantics.
+            const bool supports_indexed = indexed_bias_dev != nullptr &&
+                (cparams.offload_kqv || ggml_backend_dev_type(indexed_bias_dev) == GGML_BACKEND_DEVICE_TYPE_CPU) &&
+                ggml_backend_dev_supports_op(indexed_bias_dev, cur);
+            if (!supports_indexed) {
+                ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
+                cur->src[3] = dense_bias_mask();
+            }
+        }
+
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
@@ -3048,6 +3087,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
     } else {
+        if (bias_table) {
+            kq_mask = dense_bias_mask();
+        }
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 
@@ -3501,7 +3543,10 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla,
             float     kq_scale,
             int       il,
-        ggml_tensor * kq_mask_override) const {
+        ggml_tensor * kq_mask_override,
+        ggml_tensor * bias_table,
+        ggml_tensor * bias_indices,
+        ggml_backend_dev_t indexed_bias_dev) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
@@ -3562,7 +3607,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+            bias_table, bias_indices, indexed_bias_dev);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {

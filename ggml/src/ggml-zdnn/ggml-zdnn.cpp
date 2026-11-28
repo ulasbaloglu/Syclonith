@@ -127,7 +127,7 @@ static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_d
             } break;
 
         case GGML_OP_FLASH_ATTN_EXT:
-            return ggml_zdnn_supports_flash_attn_ext(ctx_dev, op);
+            return !ggml_flash_attn_ext_has_indexed_bias(op) && ggml_zdnn_supports_flash_attn_ext(ctx_dev, op);
 
         default:
             return false;
