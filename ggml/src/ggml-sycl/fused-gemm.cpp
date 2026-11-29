@@ -4,6 +4,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <tuple>
@@ -1168,13 +1169,75 @@ static void append_tiles(const group & gp, std::vector<tile_desc> & tiles) {
     }
 }
 
+// NODB weight prefetch: keep only the current decoded B tile in SLM and request
+// future 64-K groups from global memory into L1. This mirrors the Intel engine's
+// NODB=1, PF_W=2 plan without introducing a second register-resident weight tile.
+static inline void fg_prefetch_l1(const uint8_t * ptr) {
+    sycl::ext::oneapi::experimental::prefetch(
+        const_cast<uint8_t *>(ptr),
+        sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::prefetch_hint_L1});
+}
+
+static inline void fg_prefetch_l1_span(const uint8_t * ptr, size_t bytes) {
+    fg_prefetch_l1(ptr);
+    const size_t line_offset = (size_t) (reinterpret_cast<std::uintptr_t>(ptr) & 63u);
+    if (line_offset + bytes > 64u) {
+        fg_prefetch_l1(ptr + (64u - line_offset));
+    }
+}
+
+template <bool REORDERED, bool Q5>
+static inline void prefetch_weight_slice(const uint8_t * w, int blocks, int64_t ibs, int ib32) {
+    // One 32-K sub-block is consumed by four decode8 calls (sub = 0..3).
+    // Prefetch its packed quant bytes once, together with the compact metadata.
+    GGML_UNUSED(blocks);
+    if constexpr (REORDERED) {
+        const size_t q_bytes = (size_t) blocks * (QK_K / 2);
+        const uint8_t * qs = w + (size_t) ibs * (QK_K / 2);
+        fg_prefetch_l1_span(qs + 32 * (ib32 >> 1), 32);
+
+        size_t offset = q_bytes;
+        if constexpr (Q5) {
+            const uint8_t * qh = w + offset + (size_t) ibs * (QK_K / 8);
+            fg_prefetch_l1_span(qh, QK_K / 8);
+            offset += (size_t) blocks * (QK_K / 8);
+        }
+        const uint8_t * scales = w + offset + (size_t) ibs * K_SCALE_SIZE;
+        fg_prefetch_l1_span(scales, K_SCALE_SIZE);
+        const uint8_t * dms = w + offset + (size_t) blocks * K_SCALE_SIZE +
+                              (size_t) ibs * sizeof(sycl::half2);
+        fg_prefetch_l1_span(dms, sizeof(sycl::half2));
+    } else if constexpr (Q5) {
+        const block_q5_K * b = reinterpret_cast<const block_q5_K *>(w) + ibs;
+        // dm/scales/qh occupy the header region; qs is selected by this K pair.
+        fg_prefetch_l1_span(reinterpret_cast<const uint8_t *>(&b->dm), 4 + K_SCALE_SIZE + QK_K / 8);
+        fg_prefetch_l1_span(b->qs + 32 * (ib32 >> 1), 32);
+    } else {
+        const block_q4_K * b = reinterpret_cast<const block_q4_K *>(w) + ibs;
+        fg_prefetch_l1_span(reinterpret_cast<const uint8_t *>(&b->dm), 4 + K_SCALE_SIZE);
+        fg_prefetch_l1_span(b->qs + 32 * (ib32 >> 1), 32);
+    }
+}
+
+static bool weight_prefetch_enabled() {
+    static const bool value = [] {
+        const char * e = std::getenv("GGML_SYCL_MOE_XMXG_NODB_PREFETCH");
+        // Enabled by default; set to 0 to compare against the demand-load-only path.
+        const bool enabled = e == nullptr || std::atoi(e) != 0;
+        GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MOE_XMXG_NODB_PREFETCH", enabled ? 1 : 0);
+        return enabled;
+    }();
+    return value;
+}
+
 template <typename T, bool REORDERED, bool Q5, bool SUMMED> class small_kernel;
 template <typename T, bool REORDERED, bool Q5, bool SUMMED> class large_kernel;
 template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED>
 static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_base, size_t expert_stride,
                    const T * X, float * Y, int blocks, int ntiles, int N, int K,
                    const mmid_row_mapping * row_mapping, const float * route_weights,
-                   int n_ids, float * sum_dst) {
+                   int n_ids, float * sum_dst, bool prefetch_weights) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
@@ -1214,6 +1277,30 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                    }
+                }
+                // NODB + PF_W=2, matching the Intel engine's Q4 prefill plan:
+                // warm up group 1 before group 0, then keep group g+2 prefetched
+                // while group g is decoded/computed. The kernel retains only the
+                // current B tile in SLM; no future weight tile is held in registers.
+                if (prefetch_weights && ((k0 == 0 && K > 64) || ((k0 & 63) == 0 && k0 + 128 < K))) {
+                    const int prefetch_k0 = k0 == 0 ? 64 : k0 + 128;
+                    for (int r = lid; r < BN; r += WG) {
+                        const int nr = n0 + r;
+                        const int64_t flat = (int64_t) nr * K + prefetch_k0;
+                        const int64_t ibs = flat >> 8;
+                        const int ib32 = (int) ((flat & 255) >> 5);
+                        prefetch_weight_slice<REORDERED, Q5>(w, blocks, ibs, ib32);
+                    }
+                }
+                if (prefetch_weights && k0 == 0 && K > 128) {
+                    const int prefetch_k0 = 128;
+                    for (int r = lid; r < BN; r += WG) {
+                        const int nr = n0 + r;
+                        const int64_t flat = (int64_t) nr * K + prefetch_k0;
+                        const int64_t ibs = flat >> 8;
+                        const int ib32 = (int) ((flat & 255) >> 5);
+                        prefetch_weight_slice<REORDERED, Q5>(w, blocks, ibs, ib32);
                     }
                 }
                 // Decode each output row's next 32 quantized values directly into the B tile.
@@ -1293,22 +1380,22 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
                           size_t expert_stride, const T * X, float * Y, int blocks,
                           int ntiles, int N, int K, bool reordered,
                           const mmid_row_mapping * row_mapping, const float * route_weights,
-                          int n_ids, float * sum_dst) {
+                          int n_ids, float * sum_dst, bool prefetch_weights) {
     if (reordered) {
         if constexpr (std::is_same_v<C, small_config>) {
             launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
         } else {
             launch<C, large_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
         }
     } else {
         if constexpr (std::is_same_v<C, small_config>) {
             launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
         } else {
             launch<C, large_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
         }
     }
 }
@@ -1398,23 +1485,24 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
 
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    const bool prefetch_weights = weight_prefetch_enabled();
     if (n_small_tiles != 0) {
         if (q5) launch_layout<small_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
         else    launch_layout<small_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
     }
 
     if (n_large_tiles != 0) {
         const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
         if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
         else    launch_layout<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
     }
     return true;
 }
