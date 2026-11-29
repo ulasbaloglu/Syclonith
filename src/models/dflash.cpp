@@ -496,8 +496,9 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * unary_rows  = ggml_get_rows(ctx0, logits_rows, candidates);
+    ggml_set_name(unary_rows, "dflash_selector_unary_rows");
+    ggml_tensor * unary       = ggml_reshape_2d(ctx0, unary_rows, top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -518,12 +519,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
-        ggml_tensor * successor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks)),
-                rank, top_k, n_pos, n_blocks);
-        ggml_tensor * predecessor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
-                rank, n_pred, n_pos, n_blocks);
+        ggml_tensor * successor_rows = ggml_get_rows(ctx0, model.dflash_selector_next,
+                ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks));
+        ggml_set_name(successor_rows, "dflash_selector_next_rows");
+        ggml_tensor * successor = ggml_reshape_4d(ctx0, successor_rows, rank, top_k, n_pos, n_blocks);
+
+        ggml_tensor * predecessor_rows = ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids);
+        ggml_set_name(predecessor_rows, "dflash_selector_prev_rows");
+        ggml_tensor * predecessor = ggml_reshape_4d(ctx0, predecessor_rows, rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
         ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
@@ -698,6 +701,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     ggml_tensor * inp_tokens = inp->tokens;
 
     ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    ggml_set_name(inpL, "dflash_token_embedding_rows");
     if (model.tok_norm) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
