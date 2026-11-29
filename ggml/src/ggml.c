@@ -1115,9 +1115,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "GLU",
     "REL_MASK",
+    "CLIP_NORM",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1233,9 +1234,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "glu(x)",
     "rel_mask(table, idx, mask, sink)",
+    "clip_norm(x, s, tau)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3225,6 +3227,35 @@ struct ggml_tensor * ggml_rel_mask_sink(
     result->src[1] = idx;
     result->src[2] = mask;
     result->src[3] = sink;
+    return result;
+}
+
+// ggml_clip_norm
+
+struct ggml_tensor * ggml_clip_norm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * tau,
+        float                 t) {
+    GGML_ASSERT(x != NULL && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT(t > 0.0f);
+    if (s) {
+        GGML_ASSERT(s->type == GGML_TYPE_F32 && ggml_is_contiguous(s));
+        GGML_ASSERT(s->ne[0] == x->ne[0] && s->ne[1] == x->ne[1] && s->ne[2] == 1 && s->ne[3] == 1);
+    }
+    if (tau) {
+        GGML_ASSERT(tau->type == GGML_TYPE_F32 && ggml_is_contiguous(tau));
+        GGML_ASSERT(ggml_nelements(tau) == x->ne[2]);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], x->ne[2]);
+    ggml_set_op_params_f32(result, 0, t);
+    result->op = GGML_OP_CLIP_NORM;
+    result->src[0] = x;
+    result->src[1] = s;
+    result->src[2] = tau;
     return result;
 }
 

@@ -10763,6 +10763,39 @@ static std::string var_to_str(const std::array<int32_t, GGML_MAX_OP_PARAMS / siz
 }
 
 
+// GGML_OP_CLIP_NORM (Inkling 2)
+struct test_clip_norm : public test_case {
+    const std::array<int64_t, 3> ne;
+    const bool with_s;
+    const bool with_tau;
+    const float threshold;
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne, with_s, with_tau, threshold);
+    }
+
+    test_clip_norm(std::array<int64_t, 3> ne = {128, 24, 3}, bool with_s = true, bool with_tau = true, float threshold = 22.6f)
+        : ne(ne), with_s(with_s), with_tau(with_tau), threshold(threshold) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(x, "x");
+        ggml_tensor * s = with_s ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]) : nullptr;
+        ggml_tensor * tau = with_tau ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, ne[2]) : nullptr;
+        if (s) ggml_set_name(s, "s");
+        if (tau) ggml_set_name(tau, "tau");
+        ggml_tensor * out = ggml_clip_norm(ctx, x, s, tau, threshold);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor != nullptr; tensor = ggml_get_next_tensor(ctx, tensor)) {
+            init_tensor_uniform(tensor, -8.0f, 8.0f);
+        }
+    }
+};
+
 struct test_generic_op : public test_case {
     const ggml_op op;
     const ggml_type type;
@@ -14126,6 +14159,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_0, GGML_TYPE_F32, 32, 10, false, 640, 4, k));
     }
 
+    // Inkling 2 fused row clipping, including generation and prompt shapes.
+    for (bool with_s : {false, true}) {
+        for (bool with_tau : {false, true}) {
+            test_cases.emplace_back(new test_clip_norm({128, 24, 3}, with_s, with_tau, 22.6f));
+            test_cases.emplace_back(new test_clip_norm({128, 8, 1}, with_s, with_tau, 22.6f));
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -14707,6 +14748,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                     }
                 }
             }
+        }
+    }
+
+    // Inkling 2 fused row clipping: optional per-channel and per-token scales.
+    for (bool with_s : {false, true}) {
+        for (bool with_tau : {false, true}) {
+            test_cases.emplace_back(new test_clip_norm({128, 24, 3}, with_s, with_tau, 22.6f));
+            test_cases.emplace_back(new test_clip_norm({16, 24, 1}, with_s, with_tau, 8.0f));
+            test_cases.emplace_back(new test_clip_norm({128, 8, 5}, with_s, with_tau, 60.0f));
+            test_cases.emplace_back(new test_clip_norm({200, 3, 2}, with_s, with_tau, 1000.0f));
         }
     }
 

@@ -115,12 +115,10 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const 
     return std::make_unique<graph>(*this, params);
 }
 
-ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
-    if (scale) {
-        cur = ggml_mul(ctx0, cur, scale);
-    }
-    // x*min(1, t/|x|) = t*x/max(|x|, t), and l2_norm(x, eps) = x/max(|x|, eps)
-    return ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
+ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, ggml_tensor * tau) {
+    // One CLIP_NORM op fuses optional channel scaling, row L2 clipping and
+    // the full-attention per-token position multiplier.
+    return ggml_clip_norm(ctx0, cur, scale, tau, threshold);
 }
 
 // The normalized states of a list, last first: [norm(l_n-1), ..., norm(l_0)].
@@ -279,14 +277,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     auto * v = convolve(build_lora_mm(l.wv, inputs[2]), l.attn_v_conv,
             swa ? nullptr : build_lora_mm(l.attn_v_conv_proj, inputs[2]), state, history, recr, kv);
     auto * r = build_lora_mm(l.attn_rel, inputs[0]);
-    q = clip(ggml_reshape_3d(ctx0, q, hd, nh, n_tokens), l.attn_q_clip, hparams.f_qk_clip);
+    q = clip(ggml_reshape_3d(ctx0, q, hd, nh, n_tokens), l.attn_q_clip, hparams.f_qk_clip, swa ? nullptr : tau);
     k = clip(ggml_reshape_3d(ctx0, k, hd, nk, n_tokens), nullptr, hparams.f_qk_clip);
     v = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, v, hd, nk, n_tokens), hparams.f_norm_rms_eps);
-    r = clip(ggml_reshape_3d(ctx0, r, hparams.n_relative, nh, n_tokens), l.attn_rel_clip, hparams.f_relative_clip);
-    if (!swa) {
-        q = ggml_mul(ctx0, q, tau);
-        r = ggml_mul(ctx0, r, tau);
-    }
+    r = clip(ggml_reshape_3d(ctx0, r, hparams.n_relative, nh, n_tokens), l.attn_rel_clip, hparams.f_relative_clip, swa ? nullptr : tau);
     auto * mask = swa ? attn->get_kq_mask_swa() : attn->get_kq_mask();
     auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
     auto * rel_sink = sinks;

@@ -605,8 +605,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
-        // Inkling 2 relative-position attention mask fusion. Keep new ops appended.
+        // Inkling 2 fused operations. Keep new ops appended.
         GGML_OP_REL_MASK,
+        GGML_OP_CLIP_NORM,
 
         GGML_OP_COUNT,
     };
@@ -1425,6 +1426,18 @@ extern "C" {
             struct ggml_tensor  * sink,
             int                   h0,
             int                   n_h);
+
+    // Inkling 2: clip each [ne0] row after optional per-channel scaling and
+    // optional per-token scaling. y[:, r, k] = t*xs/max(norm(xs), t)*tau[k],
+    // where xs = x[:, r, k]*s[:, r]. x is F32 [n, n_rows, n_tok] with
+    // contiguous elements within rows; s is optional contiguous F32 [n, n_rows];
+    // tau is optional contiguous F32 with n_tok elements.
+    GGML_API struct ggml_tensor * ggml_clip_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * tau,
+            float                 t);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(

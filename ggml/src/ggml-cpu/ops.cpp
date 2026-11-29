@@ -3855,6 +3855,41 @@ static void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_t
     }
 }
 
+// ggml_compute_forward_clip_norm
+
+void ggml_compute_forward_clip_norm(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x   = dst->src[0];
+    const ggml_tensor * s   = dst->src[1];
+    const ggml_tensor * tau = dst->src[2];
+
+    const float   t      = ggml_get_op_params_f32(dst, 0);
+    const int64_t n      = x->ne[0];
+    const int64_t n_rows = x->ne[1];
+    const int64_t n_tok  = x->ne[2];
+
+    for (int64_t row = params->ith; row < n_rows*n_tok; row += params->nth) {
+        const int64_t r = row % n_rows;
+        const int64_t k = row / n_rows;
+        const float * xr = (const float *) ((const char *) x->data + r*x->nb[1] + k*x->nb[2]);
+        const float * sr = s ? (const float *) ((const char *) s->data + r*s->nb[1]) : nullptr;
+        float * dr = (float *) ((char *) dst->data + r*dst->nb[1] + k*dst->nb[2]);
+
+        float sum = 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = xr[i] * (sr ? sr[i] : 1.0f);
+            sum += v*v;
+        }
+        const float tau_k = tau ? ((const float *) tau->data)[k] : 1.0f;
+        const float scale = t / std::max(sqrtf(sum), t) * tau_k;
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = xr[i] * (sr ? sr[i] : 1.0f);
+            dr[i] = v * scale;
+        }
+    }
+}
+
 // ggml_compute_forward_rel_mask
 void ggml_compute_forward_rel_mask(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * table = dst->src[0];
