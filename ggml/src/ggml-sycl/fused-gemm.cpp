@@ -1078,11 +1078,19 @@ namespace fg_xmxg {
 constexpr int SG = 8;
 constexpr int MAX_EXPERTS = 16;
 struct group {
-    const uint8_t * w[MAX_EXPERTS];
+    int32_t expert[MAX_EXPERTS];
     int32_t off[MAX_EXPERTS + 1];
-    int32_t tstart[MAX_EXPERTS + 1];
     int32_t n;
 };
+
+// One workgroup consumes one descriptor. row_start is the absolute row in the
+// compact expert-sorted activation/output buffers, not an expert-relative row.
+struct tile_desc {
+    int32_t expert;
+    int32_t row_start;
+    int32_t rows;
+};
+static_assert(std::is_trivially_copyable_v<tile_desc>);
 template <int SGM_, int SGN_, int MT_, int NT_> struct config {
     static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_;
     static constexpr int KS = 32, BM = SGM * MT * 8, BN = SGN * NT * SG, WG = SGM * SGN * SG;
@@ -1151,23 +1159,22 @@ static inline void decode8(const uint8_t * w, int64_t blocks, int64_t ibs, int i
 }
 
 template <class C>
-static int fill_tiles(group & gp) {
-    int t = 0;
+static void append_tiles(const group & gp, std::vector<tile_desc> & tiles) {
     for (int i = 0; i < gp.n; ++i) {
-        gp.tstart[i] = t;
-        const int rows = gp.off[i + 1] - gp.off[i];
-        t += (rows + C::BM - 1) / C::BM;
+        const int32_t end = gp.off[i + 1];
+        for (int32_t row = gp.off[i]; row < end; row += C::BM) {
+            tiles.push_back({ gp.expert[i], row, std::min<int32_t>(C::BM, end - row) });
+        }
     }
-    gp.tstart[gp.n] = t;
-    return t;
 }
 
 template <typename T, bool REORDERED, bool Q5, bool SUMMED> class small_kernel;
 template <typename T, bool REORDERED, bool Q5, bool SUMMED> class large_kernel;
 template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED>
-static void launch(sycl::queue & q, const group & gp, const T * X, float * Y, int blocks,
-                   int ntiles, int N, int K, const mmid_row_mapping * row_mapping,
-                   const float * route_weights, int n_ids, float * sum_dst) {
+static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_base, size_t expert_stride,
+                   const T * X, float * Y, int blocks, int ntiles, int N, int K,
+                   const mmid_row_mapping * row_mapping, const float * route_weights,
+                   int n_ids, float * sum_dst) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
@@ -1179,16 +1186,16 @@ static void launch(sycl::queue & q, const group & gp, const T * X, float * Y, in
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int t = (int) it.get_group(0);
-            int e = 0;
-            while (e + 1 < gp.n && t >= gp.tstart[e + 1]) ++e;
-            const int m0 = (t - gp.tstart[e]) * BM;
-            const int rows = sycl::min(BM, gp.off[e + 1] - gp.off[e] - m0);
-            const T * Xe = X + ((size_t) gp.off[e] + m0) * K;
+            const tile_desc tile = tiles[t];
+            const int e = tile.expert;
+            const int row_start = tile.row_start;
+            const int rows = tile.rows;
+            const T * Xe = X + (size_t) row_start * K;
             float * Ye = nullptr;
             if constexpr (!SUMMED) {
-                Ye = Y + ((size_t) gp.off[e] + m0) * N;
+                Ye = Y + (size_t) row_start * N;
             }
-            const uint8_t * w = gp.w[e];
+            const uint8_t * w = (const uint8_t *) src0_base + (size_t) e * expert_stride;
             const int n0 = (int) it.get_group(1) * BN;
             const int lid = (int) it.get_local_id(1), sgid = lid / SG;
             const int sgm = sgid / C::SGN, sgn = sgid % C::SGN;
@@ -1250,7 +1257,7 @@ static void launch(sycl::queue & q, const group & gp, const T * X, float * Y, in
                         const int lim = sycl::min(8, rows - r);
                         const int ln = (int) sg.get_local_linear_id();
                         for (int rr = 0; rr < lim; ++rr) {
-                            const int compact_row = gp.off[e] + m0 + r + rr;
+                            const int compact_row = row_start + r + rr;
                             const mmid_row_mapping mapping = row_mapping[compact_row];
                             const float weight = route_weights[(int64_t) mapping.i2 * n_ids + mapping.i1];
                             const float value = st[rr * TN + ln] * weight;
@@ -1282,25 +1289,26 @@ static void launch(sycl::queue & q, const group & gp, const T * X, float * Y, in
 }
 
 template <class C, typename T, bool Q5, bool SUMMED>
-static void launch_layout(sycl::queue & q, const group & gp, const T * X, float * Y, int blocks,
+static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void * src0_base,
+                          size_t expert_stride, const T * X, float * Y, int blocks,
                           int ntiles, int N, int K, bool reordered,
                           const mmid_row_mapping * row_mapping, const float * route_weights,
                           int n_ids, float * sum_dst) {
     if (reordered) {
         if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, gp, X, Y, blocks, ntiles, N, K,
-                row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         } else {
-            launch<C, large_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, gp, X, Y, blocks, ntiles, N, K,
-                row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, large_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         }
     } else {
         if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, gp, X, Y, blocks, ntiles, N, K,
-                row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         } else {
-            launch<C, large_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, gp, X, Y, blocks, ntiles, N, K,
-                row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, large_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         }
     }
 }
@@ -1334,8 +1342,12 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
         packed[i] = (T) src1[i];
     });
 
-    // Batch at most 16 active experts per launch. The row offsets are absolute in the already
-    // expert-sorted activation/output buffers; zero-count experts can be skipped without gaps.
+    // Retain the existing per-16-expert shape heuristic, but build one global
+    // tile list for each kernel configuration. The Intel engine uses the same
+    // work-item-table principle: each workgroup reads its expert/row descriptor
+    // directly instead of launching a separate kernel for each expert batch.
+    std::vector<tile_desc> small_tiles;
+    std::vector<tile_desc> large_tiles;
     int64_t e = 0;
     while (e < n_as) {
         group gp{};
@@ -1343,7 +1355,7 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
             const int64_t first = expert_row_offsets[e];
             const int64_t last  = expert_row_offsets[e + 1];
             if (last > first) {
-                gp.w[gp.n] = (const uint8_t *) src0_base + (size_t) e * expert_stride;
+                gp.expert[gp.n] = (int32_t) e;
                 gp.off[gp.n] = (int32_t) first;
                 gp.off[gp.n + 1] = (int32_t) last;
                 ++gp.n;
@@ -1354,20 +1366,55 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
 
         const int64_t group_rows = (int64_t) gp.off[gp.n] - gp.off[0];
         const int64_t avg_rows = group_rows / gp.n;
-        const bool q5 = src0_type == GGML_TYPE_Q5_K;
         if (avg_rows < 96) {
-            const int ntiles = fill_tiles<small_config>(gp);
-            if (q5) launch_layout<small_config, T, true, SUMMED>(q, gp, packed, dst, blocks, ntiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
-            else    launch_layout<small_config, T, false, SUMMED>(q, gp, packed, dst, blocks, ntiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
+            append_tiles<small_config>(gp, small_tiles);
         } else {
-            const int ntiles = fill_tiles<large_config>(gp);
-            if (q5) launch_layout<large_config, T, true, SUMMED>(q, gp, packed, dst, blocks, ntiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
-            else    launch_layout<large_config, T, false, SUMMED>(q, gp, packed, dst, blocks, ntiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
+            append_tiles<large_config>(gp, large_tiles);
         }
+    }
+
+    const size_t n_small_tiles = small_tiles.size();
+    const size_t n_large_tiles = large_tiles.size();
+    if (n_small_tiles > (size_t) INT_MAX || n_large_tiles > (size_t) INT_MAX) {
+        GGML_LOG_WARN("%s: MoE tile schedule exceeds the supported launch range\n", __func__);
+        return false;
+    }
+
+    // Upload the descriptor array while the host-side vector is still alive.
+    // The host buffer is local to this function, so the copy must complete before
+    // returning or the asynchronous transfer could read freed/reused memory.
+    std::vector<tile_desc> tiles;
+    tiles.reserve(n_small_tiles + n_large_tiles);
+    tiles.insert(tiles.end(), small_tiles.begin(), small_tiles.end());
+    tiles.insert(tiles.end(), large_tiles.begin(), large_tiles.end());
+    if (tiles.empty()) return true;
+
+    ggml_sycl_pool_alloc<tile_desc> tiles_dev(pool, tiles.size());
+    if (tiles_dev.get() == nullptr) {
+        GGML_LOG_WARN("%s: unable to allocate %zu bytes for MoE tile descriptors; using fallback\n",
+                      __func__, tiles.size() * sizeof(tile_desc));
+        return false;
+    }
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
+
+    const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    if (n_small_tiles != 0) {
+        if (q5) launch_layout<small_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+            packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
+            row_mapping, route_weights, n_ids, sum_dst);
+        else    launch_layout<small_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+            packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
+            row_mapping, route_weights, n_ids, sum_dst);
+    }
+
+    if (n_large_tiles != 0) {
+        const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
+        if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
+            packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
+            row_mapping, route_weights, n_ids, sum_dst);
+        else    launch_layout<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
+            packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
+            row_mapping, route_weights, n_ids, sum_dst);
     }
     return true;
 }

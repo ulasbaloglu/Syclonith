@@ -5790,8 +5790,331 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
         src1_row_stride, stream);
 }
 
-// counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
-// builds a projection of a memory layout where each expert's slice is contiguous
+// The GPU builds a stable expert-sorted mapping from block histograms and offsets.
+// Route IDs and the compact (slot, token) mapping stay on the device.
+static constexpr int MMID_GPU_SORT_BLOCK_TOKENS = 64;
+
+static bool ggml_sycl_mmid_gpu_sort_enabled() {
+    static const bool enabled = [] {
+        // GPU sorting is the default for multi-token MoE workloads. Set the
+        // environment variable to 0 to force the legacy host-side sorter.
+        const char * e = std::getenv("GGML_SYCL_MMID_GPU_SORT");
+        const bool value = e == nullptr || std::atoi(e) != 0;
+        GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MMID_GPU_SORT", value ? 1 : 0);
+        return value;
+    }();
+    return enabled;
+}
+
+template <int EPL>
+static sycl::event mmid_gpu_histogram_stage(
+        const char * ids_data, size_t ids_nb0, size_t ids_nb1,
+        int64_t n_ids, int64_t n_as, int64_t n_tokens, int64_t n_blocks,
+        int64_t block_tokens, size_t lanes, size_t staged_items,
+        int32_t * counts, int64_t total_hist_items, sycl::queue & q) {
+    return q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int32_t, 1> staged_ids(sycl::range<1>(staged_items), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_blocks * lanes), sycl::range<1>(lanes)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t block = item.get_group(0);
+                const size_t lane = item.get_local_id(0);
+                const int64_t token_begin = block * block_tokens;
+                const int64_t token_end = token_begin + block_tokens < n_tokens
+                    ? token_begin + block_tokens : n_tokens;
+                const size_t block_pairs = (size_t) (token_end - token_begin) * (size_t) n_ids;
+
+                for (size_t i = lane; i < block_pairs; i += lanes) {
+                    const int64_t token = token_begin + (int64_t) (i / (size_t) n_ids);
+                    const int64_t slot = (int64_t) (i % (size_t) n_ids);
+                    staged_ids[i] = *reinterpret_cast<const int32_t *>(
+                        ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
+                }
+                sycl::group_barrier(item.get_group());
+
+                // EPL is a compile-time constant, so the compiler can keep
+                // these private counters in registers and unroll the updates.
+                int32_t lane_counts[EPL] = {};
+                int32_t invalid = 0;
+                for (size_t i = 0; i < block_pairs; ++i) {
+                    const int32_t id = staged_ids[i];
+#pragma unroll
+                    for (int j = 0; j < EPL; ++j) {
+                        const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                        if (expert < n_as) {
+                            lane_counts[j] += (id == expert);
+                        }
+                    }
+                    if (lane == 0 && id != -1 && (id < 0 || id >= n_as)) {
+                        ++invalid;
+                    }
+                }
+
+#pragma unroll
+                for (int j = 0; j < EPL; ++j) {
+                    const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                    if (expert < n_as) {
+                        counts[block * n_as + expert] = lane_counts[j];
+                    }
+                }
+                if (lane == 0) {
+                    counts[(size_t) total_hist_items + (size_t) block] = invalid;
+                }
+            });
+    });
+}
+
+static bool mmid_gpu_counting_sort_rows(
+        const ggml_tensor * ids, int64_t n_ids, int64_t n_as, int64_t n_tokens,
+        int64_t n_routed_rows, mmid_row_mapping * row_mapping,
+        std::vector<int64_t> & expert_counts,
+        std::vector<int64_t> & expert_row_offsets,
+        sycl::queue & q, ggml_sycl_pool & pool) {
+    if (ids == nullptr || ids->data == nullptr || row_mapping == nullptr || ids->type != GGML_TYPE_I32 ||
+        n_ids <= 0 || n_ids > INT32_MAX || n_as <= 0 || n_tokens <= 0 || n_tokens > INT32_MAX ||
+        n_routed_rows <= 0 || n_routed_rows > INT32_MAX || n_as > INT32_MAX ||
+        ids->nb[0] != sizeof(int32_t) || ids->nb[1] == 0 ||
+        ids->nb[1] < (size_t) n_ids * sizeof(int32_t) || (size_t) n_tokens > SIZE_MAX / ids->nb[1]) {
+        return false;
+    }
+
+    const size_t local_mem_size = q.get_device().get_info<sycl::info::device::local_mem_size>();
+    int64_t block_tokens = MMID_GPU_SORT_BLOCK_TOKENS;
+    while (block_tokens > 1 &&
+           (uint64_t) block_tokens * (uint64_t) n_ids * sizeof(int32_t) > local_mem_size / 2) {
+        block_tokens /= 2;
+    }
+    if ((uint64_t) block_tokens * (uint64_t) n_ids * sizeof(int32_t) > local_mem_size) {
+        return false;
+    }
+    const size_t staged_items = (size_t) block_tokens * (size_t) n_ids;
+    const size_t lanes = std::min<size_t>((size_t) n_as,
+        std::min<size_t>(128, q.get_device().get_info<sycl::info::device::max_work_group_size>()));
+    if (lanes == 0) {
+        return false;
+    }
+    // The cooperative scatter keeps a small, fixed set of expert row cursors
+    // per lane. Check this before submitting histogram/scan work so an
+    // unsupported expert count can safely fall back without live pool buffers.
+    constexpr size_t max_experts_per_lane = 8;
+    const size_t experts_per_lane = ((size_t) n_as + lanes - 1) / lanes;
+    if (experts_per_lane > max_experts_per_lane) {
+        return false;
+    }
+    const int64_t n_blocks = (n_tokens + block_tokens - 1) / block_tokens;
+    if (n_blocks <= 0 || (uint64_t) n_blocks > SIZE_MAX / (uint64_t) n_as ||
+        (uint64_t) n_blocks * (uint64_t) n_as > SIZE_MAX / sizeof(int32_t) - (uint64_t) n_blocks) {
+        return false;
+    }
+
+    const size_t hist_items = (size_t) n_blocks * (size_t) n_as;
+    ggml_sycl_pool_alloc<int32_t> block_counts(pool, hist_items + (size_t) n_blocks);
+    ggml_sycl_pool_alloc<int32_t> expert_offsets(pool, (size_t) n_as + 1);
+    if (block_counts.get() == nullptr || expert_offsets.get() == nullptr) {
+        return false;
+    }
+
+    const char * ids_data = (const char *) ids->data;
+    const size_t ids_nb0 = ids->nb[0];
+    const size_t ids_nb1 = ids->nb[1];
+    int32_t * counts = block_counts.get();
+    int32_t * offsets = expert_offsets.get();
+    const int64_t total_hist_items = n_blocks * n_as;
+
+    // The engine builds a compile-time EPL kernel variant so each lane's
+    // expert counters are scalarized into registers. Specialize the small
+    // runtime range here rather than using a dynamically indexed private array.
+    sycl::event hist_event;
+    switch (experts_per_lane) {
+        case 1:
+            hist_event = mmid_gpu_histogram_stage<1>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 2:
+            hist_event = mmid_gpu_histogram_stage<2>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 3:
+            hist_event = mmid_gpu_histogram_stage<3>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 4:
+            hist_event = mmid_gpu_histogram_stage<4>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 5:
+            hist_event = mmid_gpu_histogram_stage<5>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 6:
+            hist_event = mmid_gpu_histogram_stage<6>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 7:
+            hist_event = mmid_gpu_histogram_stage<7>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 8:
+            hist_event = mmid_gpu_histogram_stage<8>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        default:
+            return false;
+    }
+
+    // Scan the expert totals and each expert's block counts in one work-group.
+    const sycl::event scan_event = q.submit([&](sycl::handler & cgh) {
+        cgh.depends_on(hist_event);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(lanes), sycl::range<1>(lanes)),
+            [=](sycl::nd_item<1> item) {
+                const size_t lane = item.get_local_id(0);
+                for (int64_t expert = (int64_t) lane; expert < n_as; expert += (int64_t) lanes) {
+                    int32_t expert_rows = 0;
+                    for (int64_t block = 0; block < n_blocks; ++block) {
+                        expert_rows += counts[block * n_as + expert];
+                    }
+                    offsets[expert] = expert_rows;
+                }
+                item.barrier(sycl::access::fence_space::global_and_local);
+
+                if (lane == 0) {
+                    int32_t invalid = 0;
+                    for (int64_t block = 0; block < n_blocks; ++block) {
+                        invalid += counts[(size_t) total_hist_items + (size_t) block];
+                    }
+                    if (invalid != 0) {
+                        offsets[n_as] = -1;
+                    } else {
+                        int32_t total_rows = 0;
+                        for (int64_t expert = 0; expert < n_as; ++expert) {
+                            const int32_t expert_rows = offsets[expert];
+                            offsets[expert] = total_rows;
+                            total_rows += expert_rows;
+                        }
+                        offsets[n_as] = total_rows;
+                    }
+                }
+                item.barrier(sycl::access::fence_space::global_and_local);
+
+                if (offsets[n_as] >= 0) {
+                    for (int64_t expert = (int64_t) lane; expert < n_as; expert += (int64_t) lanes) {
+                        int32_t row = offsets[expert];
+                        for (int64_t block = 0; block < n_blocks; ++block) {
+                            const int64_t index = block * n_as + expert;
+                            const int32_t count = counts[index];
+                            counts[index] = row;
+                            row += count;
+                        }
+                    }
+                }
+            });
+    });
+
+    // Workgroup-cooperative stable scatter, following the multi-workgroup
+    // engine design: one workgroup owns a token block, stages its route IDs
+    // once in local memory, and assigns one or more experts to each lane.
+    // Each lane keeps its expert row cursors in private registers and walks
+    // the staged (token, slot) pairs in ascending order. This avoids the old
+    // one-work-item-per-(block, expert) design, which re-read the same route
+    // IDs from global memory for every expert.
+    mmid_row_mapping * mapping = row_mapping;
+    const sycl::event scatter_event = q.submit([&](sycl::handler & cgh) {
+        cgh.depends_on(scan_event);
+        sycl::local_accessor<int32_t, 1> staged_ids(sycl::range<1>(staged_items), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_blocks * lanes), sycl::range<1>(lanes)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t block = (int64_t) item.get_group(0);
+                const size_t lane = item.get_local_id(0);
+                const int64_t token_begin = block * block_tokens;
+                const int64_t token_end = token_begin + block_tokens < n_tokens
+                    ? token_begin + block_tokens : n_tokens;
+                const size_t block_pairs = (size_t) (token_end - token_begin) * (size_t) n_ids;
+
+                // Cooperative, coalesced staging. Every lane subsequently
+                // reads this local copy, rather than reloading global IDs.
+                for (size_t i = lane; i < block_pairs; i += lanes) {
+                    const int64_t token = token_begin + (int64_t) (i / (size_t) n_ids);
+                    const int64_t slot = (int64_t) (i % (size_t) n_ids);
+                    staged_ids[i] = *reinterpret_cast<const int32_t *>(
+                        ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
+                }
+                sycl::group_barrier(item.get_group());
+
+                if (offsets[n_as] < 0) {
+                    return;
+                }
+
+                // A lane owns experts lane + j*lanes. Keep the corresponding
+                // row cursors privately, matching the engine's EPL counters.
+                int32_t row[max_experts_per_lane];
+                for (size_t j = 0; j < experts_per_lane; ++j) {
+                    const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                    row[j] = expert < n_as ? counts[block * n_as + expert] : 0;
+                }
+
+                // Walking the staged pairs in original order preserves the
+                // CPU sort's stable (token, route-slot) ordering per expert.
+                for (size_t i = 0; i < block_pairs; ++i) {
+                    const int32_t id = staged_ids[i];
+                    for (size_t j = 0; j < experts_per_lane; ++j) {
+                        const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                        if (expert < n_as && id == expert) {
+                            mapping[row[j]].i1 = (int32_t) (i % (size_t) n_ids);
+                            mapping[row[j]].i2 = (int32_t) (token_begin + (int64_t) (i / (size_t) n_ids));
+                            ++row[j];
+                        }
+                    }
+                }
+            });
+    });
+
+    // Read back only the compact expert boundaries needed by the existing host
+    // grouped-GEMM dispatcher. Route IDs and the per-row mapping stay on device.
+    std::vector<int32_t> offsets_host((size_t) n_as + 1);
+    q.submit([&](sycl::handler & cgh) {
+        cgh.depends_on(scatter_event);
+        cgh.memcpy(offsets_host.data(), offsets, offsets_host.size() * sizeof(int32_t));
+    });
+    q.wait();
+
+    expert_row_offsets.resize((size_t) n_as + 1);
+    expert_counts.resize((size_t) n_as);
+    for (int64_t expert = 0; expert <= n_as; ++expert) {
+        expert_row_offsets[expert] = offsets_host[(size_t) expert];
+        if (expert < n_as) {
+            expert_counts[expert] = offsets_host[(size_t) expert + 1] - offsets_host[(size_t) expert];
+        }
+    }
+    return expert_row_offsets.back() >= 0 && expert_row_offsets.back() <= n_routed_rows;
+}
+
+// Zero output rows corresponding to -1 route slots. This is the device-side
+// counterpart of the host-built skipped_row_dst list used by the legacy path.
+static void mmid_zero_skipped_rows(
+        const ggml_tensor * ids, char * dst, int64_t n_ids, int64_t n_tokens,
+        int64_t ne0, size_t dst_nb1, size_t dst_nb2, sycl::queue & q) {
+    const char * ids_data = (const char *) ids->data;
+    const size_t ids_nb0 = ids->nb[0];
+    const size_t ids_nb1 = ids->nb[1];
+    const size_t pairs = (size_t) n_ids * (size_t) n_tokens;
+    q.parallel_for(sycl::range<1>(pairs), [=](sycl::id<1> tid) {
+        const size_t pair = tid[0];
+        const int64_t token = (int64_t) (pair / (size_t) n_ids);
+        const int64_t slot = (int64_t) (pair % (size_t) n_ids);
+        const int32_t expert = *reinterpret_cast<const int32_t *>(
+            ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
+        if (expert == -1) {
+            float * row = reinterpret_cast<float *>(dst + (size_t) slot * dst_nb1 + (size_t) token * dst_nb2);
+            for (int64_t col = 0; col < ne0; ++col) {
+                row[col] = 0.0f;
+            }
+        }
+    });
+}
+
+// CPU fallback for route layouts that the device sorter cannot handle.
 static void mmid_counting_sort_rows(
         const ggml_tensor * ids, const char * ids_host,
         int64_t n_ids, int64_t n_as, int64_t n_routed_rows,
@@ -5907,16 +6230,24 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         opt_for_reorder_id(&ctx, src0);
     }
 
-    std::vector<char> ids_host(ggml_nbytes(ids));
-    const char * ids_dev = (const char *) ids->data;
+    const bool route_size_fits = ids->ne[1] > 0 && n_ids > 0 &&
+        ids->ne[1] <= INT32_MAX / n_ids;
+    const int64_t n_routed_rows_total = route_size_fits ? ids->ne[1] * n_ids : INT64_MAX;
+    bool use_gpu_mmid_sort = (ne12 != 1 || is_sum) && ggml_sycl_mmid_gpu_sort_enabled() &&
+        ids->type == GGML_TYPE_I32 && n_as > 0 && n_as <= INT32_MAX &&
+        route_size_fits && n_routed_rows_total > 0;
 
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
+    std::vector<char> ids_host;
+    if (!use_gpu_mmid_sort) {
+        ids_host.resize(ggml_nbytes(ids));
+        const char * ids_dev = (const char *) ids->data;
+        SYCL_CHECK(CHECK_TRY_ERROR(
+            stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
 
-    // also ensures ctx.mmid_row_mapping_host and ctx.mmid_tile_schedule_host are drained before we
-    // refill them: the grouped GEMM enqueues an async copy out of the tile schedule, so removing
-    // this wait would let the next node overwrite a buffer the device is still reading
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+        // The legacy path consumes route IDs on the CPU. Keep its synchronization
+        // and the host scheduling-buffer lifetime guarantee unchanged.
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    }
 
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
@@ -5982,23 +6313,46 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         std::vector<int64_t> expert_row_counts;
         // where each expert's slice starts and the previous ends (row indices, right-exclusive)
         std::vector<int64_t> expert_row_offsets;
-        // the sources (slot/token pairs) of contiguous rows to guide k_copy_src1_to_contiguous
+        // Host mapping is populated only by the legacy sorter. The GPU sorter writes
+        // directly to dev_row_mapping and reads back only the expert boundaries.
         std::vector<mmid_row_mapping> & routed_row_src = ctx.mmid_row_mapping_host;
-        // the slot/token pairs of skipped slots, whose product rows must be zero in the sum fallback
         std::vector<mmid_row_mapping> skipped_row_dst;
 
-        mmid_counting_sort_rows(ids, ids_host.data(), n_ids, n_as, n_routed_rows,
-                                expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+        int64_t n_valid_rows = 0;
+        dev_row_mapping.alloc(n_routed_rows);
+        if (use_gpu_mmid_sort) {
+            if (!mmid_gpu_counting_sort_rows(ids, n_ids, n_as, ids->ne[1], n_routed_rows,
+                                             dev_row_mapping.get(), expert_row_counts,
+                                             expert_row_offsets, *stream, ctx.pool())) {
+                GGML_LOG_WARN("%s: GPU MoE sort unavailable for this shape; falling back to host sort\n", __func__);
+                use_gpu_mmid_sort = false;
+            } else {
+                n_valid_rows = expert_row_offsets.back();
+            }
+        }
+        if (!use_gpu_mmid_sort) {
+            // A GPU-pipeline allocation/shape failure may be discovered after the
+            // initial host transfer was intentionally skipped. Materialise route IDs
+            // now before entering the unchanged CPU fallback.
+            if (ids_host.empty()) {
+                ids_host.resize(ggml_nbytes(ids));
+                SYCL_CHECK(CHECK_TRY_ERROR(
+                    stream->memcpy(ids_host.data(), (const char *) ids->data, ggml_nbytes(ids))));
+                SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+            }
+            mmid_counting_sort_rows(ids, ids_host.data(), n_ids, n_as, n_routed_rows,
+                                    expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+            n_valid_rows = (int64_t) routed_row_src.size();
+            if (n_valid_rows > 0) {
+                SYCL_CHECK(CHECK_TRY_ERROR(
+                        stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
+            }
+        }
 
-        const int64_t n_valid_rows = (int64_t) routed_row_src.size();
         const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
         assert(max_work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
 
-        dev_row_mapping.alloc(n_routed_rows);
         if (n_valid_rows > 0) {
-            SYCL_CHECK(CHECK_TRY_ERROR(
-                    stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
-
             sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne10, max_work_group_size));
             sycl::range<3> grid_dims(1, 1, n_valid_rows);
             stream->submit([&](sycl::handler &cgh) {
@@ -6062,14 +6416,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         dst_contiguous.alloc(compact_bytes);
         dst_row.data = dst_contiguous.get();
 
-        if (!skipped_row_dst.empty()) {
+        char * zero_target = is_sum ? dst_products.get() : dst_original;
+        const size_t zero_nb1 = is_sum ? product_nb1 : nb1;
+        const size_t zero_nb2 = is_sum ? product_nb2 : nb2;
+        if (use_gpu_mmid_sort) {
+            mmid_zero_skipped_rows(ids, zero_target, n_ids, ids->ne[1], ne0,
+                                   zero_nb1, zero_nb2, *stream);
+        } else if (!skipped_row_dst.empty()) {
             ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped(ctx.pool(), skipped_row_dst.size());
             SYCL_CHECK(CHECK_TRY_ERROR(
                     stream->memcpy(dev_skipped.get(), skipped_row_dst.data(), skipped_row_dst.size()*sizeof(mmid_row_mapping))));
 
-            char * zero_target = is_sum ? dst_products.get() : dst_original;
-            const size_t zero_nb1 = is_sum ? product_nb1 : nb1;
-            const size_t zero_nb2 = is_sum ? product_nb2 : nb2;
             sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne0, max_work_group_size));
             sycl::range<3> grid_dims(1, 1, skipped_row_dst.size());
             stream->submit([&](sycl::handler &cgh) {
