@@ -5864,81 +5864,6 @@ static sycl::event mmid_gpu_histogram_stage(
     });
 }
 
-// Workgroup prefix stage modelled on the Intel engine's pf_moe_scan:
-// each lane owns EPL experts, accumulates their block totals privately, and
-// publishes those totals to local memory. Lane 0 performs the expert-order
-// prefix; lanes then independently turn each expert's block histogram into
-// stable block row starts. This avoids a global-memory round trip for the
-// intermediate per-expert totals.
-template <int EPL>
-static sycl::event mmid_gpu_scan_stage(
-        int32_t * counts, int32_t * offsets,
-        int64_t n_as, int64_t n_blocks, int64_t total_hist_items,
-        size_t lanes, sycl::event hist_event, sycl::queue & q) {
-    return q.submit([&](sycl::handler & cgh) {
-        cgh.depends_on(hist_event);
-        sycl::local_accessor<int32_t, 1> expert_totals(sycl::range<1>((size_t) n_as), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(lanes), sycl::range<1>(lanes)),
-            [=](sycl::nd_item<1> item) {
-                const size_t lane = item.get_local_id(0);
-                int32_t lane_totals[EPL] = {};
-
-                // Independent per-expert accumulators are compile-time
-                // scalarizable, matching the engine's tot[EPL] layout.
-#pragma unroll
-                for (int j = 0; j < EPL; ++j) {
-                    const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
-                    if (expert < n_as) {
-                        int32_t total = 0;
-                        for (int64_t block = 0; block < n_blocks; ++block) {
-                            total += counts[block * n_as + expert];
-                        }
-                        lane_totals[j] = total;
-                        expert_totals[expert] = lane_totals[j];
-                    }
-                }
-                item.barrier(sycl::access::fence_space::global_and_local);
-
-                // Preserve the existing invalid-route sentinel and the
-                // expert-major row ordering expected by scatter/GEMM.
-                if (lane == 0) {
-                    int32_t invalid = 0;
-                    for (int64_t block = 0; block < n_blocks; ++block) {
-                        invalid += counts[(size_t) total_hist_items + (size_t) block];
-                    }
-                    if (invalid != 0) {
-                        offsets[n_as] = -1;
-                    } else {
-                        int32_t total_rows = 0;
-                        for (int64_t expert = 0; expert < n_as; ++expert) {
-                            offsets[expert] = total_rows;
-                            total_rows += expert_totals[expert];
-                        }
-                        offsets[n_as] = total_rows;
-                    }
-                }
-                item.barrier(sycl::access::fence_space::global_and_local);
-
-                if (offsets[n_as] >= 0) {
-#pragma unroll
-                    for (int j = 0; j < EPL; ++j) {
-                        const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
-                        if (expert < n_as) {
-                            int32_t row = offsets[expert];
-                            for (int64_t block = 0; block < n_blocks; ++block) {
-                                const int64_t index = block * n_as + expert;
-                                const int32_t count = counts[index];
-                                counts[index] = row;
-                                row += count;
-                            }
-                        }
-                    }
-                }
-            });
-    });
-}
-
 static bool mmid_gpu_counting_sort_rows(
         const ggml_tensor * ids, int64_t n_ids, int64_t n_as, int64_t n_tokens,
         int64_t n_routed_rows, mmid_row_mapping * row_mapping,
@@ -6037,46 +5962,54 @@ static bool mmid_gpu_counting_sort_rows(
             return false;
     }
 
-    // Scan expert totals and per-expert block counts in one work-group. The
-    // EPL specialisation keeps each lane's expert totals in private registers
-    // and stages only the compact totals in local memory for the expert prefix.
-    sycl::event scan_event;
-    switch (experts_per_lane) {
-        case 1:
-            scan_event = mmid_gpu_scan_stage<1>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 2:
-            scan_event = mmid_gpu_scan_stage<2>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 3:
-            scan_event = mmid_gpu_scan_stage<3>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 4:
-            scan_event = mmid_gpu_scan_stage<4>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 5:
-            scan_event = mmid_gpu_scan_stage<5>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 6:
-            scan_event = mmid_gpu_scan_stage<6>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 7:
-            scan_event = mmid_gpu_scan_stage<7>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        case 8:
-            scan_event = mmid_gpu_scan_stage<8>(counts, offsets, n_as, n_blocks,
-                total_hist_items, lanes, hist_event, q);
-            break;
-        default:
-            return false;
-    }
+    // Scan the expert totals and each expert's block counts in one work-group.
+    const sycl::event scan_event = q.submit([&](sycl::handler & cgh) {
+        cgh.depends_on(hist_event);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(lanes), sycl::range<1>(lanes)),
+            [=](sycl::nd_item<1> item) {
+                const size_t lane = item.get_local_id(0);
+                for (int64_t expert = (int64_t) lane; expert < n_as; expert += (int64_t) lanes) {
+                    int32_t expert_rows = 0;
+                    for (int64_t block = 0; block < n_blocks; ++block) {
+                        expert_rows += counts[block * n_as + expert];
+                    }
+                    offsets[expert] = expert_rows;
+                }
+                item.barrier(sycl::access::fence_space::global_and_local);
+
+                if (lane == 0) {
+                    int32_t invalid = 0;
+                    for (int64_t block = 0; block < n_blocks; ++block) {
+                        invalid += counts[(size_t) total_hist_items + (size_t) block];
+                    }
+                    if (invalid != 0) {
+                        offsets[n_as] = -1;
+                    } else {
+                        int32_t total_rows = 0;
+                        for (int64_t expert = 0; expert < n_as; ++expert) {
+                            const int32_t expert_rows = offsets[expert];
+                            offsets[expert] = total_rows;
+                            total_rows += expert_rows;
+                        }
+                        offsets[n_as] = total_rows;
+                    }
+                }
+                item.barrier(sycl::access::fence_space::global_and_local);
+
+                if (offsets[n_as] >= 0) {
+                    for (int64_t expert = (int64_t) lane; expert < n_as; expert += (int64_t) lanes) {
+                        int32_t row = offsets[expert];
+                        for (int64_t block = 0; block < n_blocks; ++block) {
+                            const int64_t index = block * n_as + expert;
+                            const int32_t count = counts[index];
+                            counts[index] = row;
+                            row += count;
+                        }
+                    }
+                }
+            });
+    });
 
     // Workgroup-cooperative stable scatter, following the multi-workgroup
     // engine design: one workgroup owns a token block, stages its route IDs
