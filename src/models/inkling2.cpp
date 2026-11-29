@@ -234,7 +234,10 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
         }
         return false;
     };
-    const bool old_down = std::getenv("INK_OLD_DOWN") != nullptr;
+    static const bool old_down = [] {
+        const char * env = std::getenv("INK_OLD_DOWN");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
     const bool old_ctl = std::getenv("INK_OLD_CTL") != nullptr;
     ggml_tensor * down = loop.ctrl_down[ctrl];
     ggml_tensor * gain = loop.ctrl_gain[ctrl];
