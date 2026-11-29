@@ -129,10 +129,21 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    // The grouped tile/vector layouts share one mask pointer across the Q
-    // heads in a GQA group.  A per-head mask must instead be handled one Q
-    // head at a time (or by MKL FA, which has explicit head strides).
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 &&
+    // The ordinary grouped tile/vector layouts share one mask plane across
+    // the Q heads in a GQA group.  TILE also has a narrow grouped path for
+    // Inkling-style per-Q-head masks: GQA=3, D=128, one batch, and one mask
+    // plane per Q head.  That path selects a 4-head tile and masks its padded
+    // fourth lane, while applying a distinct mask-plane offset to each lane.
+    bool per_head_mask_gqa_tile = Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128 && gqa_ratio == 3 &&
+        mask && mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(sycl::half) &&
+        mask->ne[0] >= K->ne[1] && mask->ne[1] >= Q->ne[1] &&
+        mask->ne[2] == Q->ne[2] && mask->ne[3] == 1 &&
+        Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
+        K->ne[2] == V->ne[2] && Q->ne[1] <= 16 &&
+        max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask &&
+        (mask->ne[2] == 1 || per_head_mask_gqa_tile) &&
         max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
@@ -205,6 +216,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
             if (t->nb[i] % 16 != 0) {
                 gqa_opt_applies = false;
+                per_head_mask_gqa_tile = false;
                 break;
             }
         }
@@ -291,9 +303,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             }
         } else {
             if (Q->ne[1] <= 2) {
-                // TILE is faster for quantized KV decode on Xe2 (BMG); keep VEC on untested archs
+                // TILE is faster for quantized KV decode on Xe2 (BMG). Also
+                // select TILE for the explicitly supported per-head GQA=3
+                // layout, which VEC currently processes one Q head at a time.
                 const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
-                if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
+                if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
+                    per_head_mask_gqa_tile) {
                     return BEST_FATTN_KERNEL_TILE;
                 }
                 return BEST_FATTN_KERNEL_VEC;

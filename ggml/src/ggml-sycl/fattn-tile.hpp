@@ -423,6 +423,9 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
                                                  const int         stride_K2,
                                                  const int         stride_V2,
                                                  const int         stride_mask,
+                                                 const int         stride_mask_head,
+                                                 const int         gqa_ratio,
+                                                 const int         gqa_head_offset,
                                                  float * const     KQ_max,
                                                  float * const     KQ_sum,
                                                  T_acc * const     VKQ,
@@ -472,7 +475,9 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
     // Apply logit softcap + mask, update KQ_max:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        const int j = fastmodulo(col_Q_0 + (jc0 + (item_ct1.get_local_id(1) / np) * cpw) / ncols2, ne01);
+        const int jc = jc0 + (item_ct1.get_local_id(1) / np) * cpw;
+        const int j = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+        const int c = jc % ncols2;
 
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
@@ -490,9 +495,16 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
+                // Grouped GQA tiles may have a padded head lane (e.g. a
+                // three-head group in a four-column tile). For per-Q-head
+                // masks, each real lane reads its own plane; a padded lane
+                // contributes no bias and is discarded at output.
+                const float mask_value = mask && gqa_head_offset + c < gqa_ratio
+                    ? sycl::vec<sycl::half, 1>(mask[c * stride_mask_head + j * stride_mask + k_VKQ_0 + i_KQ])
+                          .convert<float, sycl::rounding_mode::automatic>()[0]
+                    : 0.0f;
                 KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] +=
-                    (ncols2 > 1 || mask) ? slope * sycl::vec<sycl::half, 1>(mask[j * stride_mask + k_VKQ_0 + i_KQ])
-                                                       .convert<float, sycl::rounding_mode::automatic>()[0] :
+                    (ncols2 > 1 || mask) ? slope * mask_value :
                                            0.0f;
 
                 KQ_max_new[jc0] =
@@ -723,17 +735,24 @@ static void flash_attn_tile(const char *  Q,
 
     const int col_Q_0 = item_ct1.get_group(2) * ncols1;  // Index of the first Q column for this SYCL block to work on.
 
-    const int           sequence  = item_ct1.get_group(0) / (ne02 / ncols2);
-    const int           head0     = item_ct1.get_group(0) * ncols2 - sequence * ne02;  // == item_ct1.get_group(0) % (ne02/ncols2)
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+    // ncols2 need not divide the GQA ratio. For GQA=3, TILE uses a
+    // four-column group and masks its padded fourth head. Decode the workgroup
+    // as (sequence, KV head, GQA tile) rather than assuming exact divisibility.
+    const int gqa_tiles = (gqa_ratio + ncols2 - 1) / ncols2;
+    const int groups_per_sequence = ne12 * gqa_tiles;
+    const int group_in_sequence = item_ct1.get_group(0) % groups_per_sequence;
+    const int sequence = item_ct1.get_group(0) / groups_per_sequence;
+    const int gqa_head_offset = (group_in_sequence % gqa_tiles) * ncols2;
+    const int head0 = (group_in_sequence / gqa_tiles) * gqa_ratio + gqa_head_offset;
     const float * Q_f  = (const float *) (Q + nb03*sequence + nb02* head0);
     const sycl::half2 * K_h2      = (const sycl::half2 *) (K + nb13 * sequence + nb12 * (head0 / gqa_ratio));
     const sycl::half2 * V_h2 =
         (const sycl::half2 *) (V + nb23 * sequence + nb22 * (head0 / gqa_ratio));  // K and V have same shape
 
-    // For a per-Q-head mask, this work-group owns one Q head when ncols2=1.
-    // The dispatch gate disables GQA head grouping for such masks, so the
-    // head offset is unambiguous here.  A singleton mask head remains shared.
+    // Anchor the mask pointer at the first Q head in this tile.  When the
+    // mask has one plane per Q head, flash_attn_tile_iter advances by
+    // stride_mask_head for each grouped head; singleton masks stay shared.
     const int mask_head = (ne32 > 1) ? (head0 % ne32) : 0;
     const sycl::half * maskh = mask
         ? (const sycl::half *) (mask + nb33 * (sequence % ne33) + nb32 * mask_head)
@@ -742,6 +761,8 @@ static void flash_attn_tile(const char *  Q,
     const int stride_K2   = nb11 / sizeof(sycl::half2);
     const int stride_V2   = nb21 / sizeof(sycl::half2);
     const int stride_mask = nb31 / sizeof(sycl::half);
+    // Broadcast masks (ne32 == 1) must remain shared across grouped heads.
+    const int stride_mask_head = ne32 > 1 ? nb32 / sizeof(sycl::half) : 0;
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
 
@@ -829,10 +850,12 @@ static void flash_attn_tile(const char *  Q,
                 i0 + (item_ct1.get_local_id(1) % np) * (warp_size * cpy_ne_D) + item_ct1.get_local_id(2) * cpy_ne_D <
                     DKQ) {
                 __dpct_align__(16) float tmp_f[cpy_ne_D] = { 0.0f };
-                ggml_sycl_memcpy_1<sizeof(tmp_f)>(
-                    tmp_f, &Q_f[c * (nb02 / sizeof(float)) + fastmodulo(col_Q_0 + j, ne01) * (nb01 / sizeof(float)) +
-                                i0 + (item_ct1.get_local_id(1) % np) * (warp_size * cpy_ne_D) +
-                                item_ct1.get_local_id(2) * cpy_ne_D]);
+                if (gqa_head_offset + c < gqa_ratio) {
+                    ggml_sycl_memcpy_1<sizeof(tmp_f)>(
+                        tmp_f, &Q_f[c * (nb02 / sizeof(float)) + fastmodulo(col_Q_0 + j, ne01) * (nb01 / sizeof(float)) +
+                                    i0 + (item_ct1.get_local_id(1) % np) * (warp_size * cpy_ne_D) +
+                                    item_ct1.get_local_id(2) * cpy_ne_D]);
+                }
 
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
@@ -874,7 +897,8 @@ static void flash_attn_tile(const char *  Q,
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                                            stride_V2, stride_mask, stride_mask_head, gqa_ratio, gqa_head_offset,
+                                            KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
                                             KQ_max_new_shared);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
@@ -882,7 +906,8 @@ static void flash_attn_tile(const char *  Q,
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                                            stride_V2, stride_mask, stride_mask_head, gqa_ratio, gqa_head_offset,
+                                            KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
                                             KQ_max_new_shared);
         }
     } else {
@@ -893,7 +918,8 @@ static void flash_attn_tile(const char *  Q,
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                                            stride_V2, stride_mask, stride_mask_head, gqa_ratio, gqa_head_offset,
+                                            KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
                                             KQ_max_new_shared);
         }
     }
@@ -983,6 +1009,9 @@ static void flash_attn_tile(const char *  Q,
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int   jc   = jc0 + (item_ct1.get_local_id(1) / np) * cpw;
+            if (gqa_head_offset + jc % ncols2 >= gqa_ratio) {
+                continue;
+            }
             const float sink = ((const float *) sinks)[head0 + jc % ncols2];
 
             float       KQ_max_new_j = sycl::fmax((float) KQ_max[jc0], sink);
@@ -1015,6 +1044,11 @@ static void flash_attn_tile(const char *  Q,
 
         const int j = jc / ncols2;
         const int c = jc % ncols2;
+
+        // The final lane in a padded GQA tile is not a real query head.
+        if (gqa_head_offset + c >= gqa_ratio) {
+            continue;
+        }
 
         if (ncols1 > 1 && col_Q_0 + j >= int(ne01.z())) {
             return;
@@ -1175,10 +1209,27 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
     //const bool nvidia = GGML_SYCL_CC_IS_NVIDIA(ggml_sycl_info().devices[ggml_sycl_get_device()].cc);
     const int gqa_limit = gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
-    // GQA grouping shares a mask pointer across the grouped Q heads.  Keep
-    // it for broadcast masks, but process heads independently when the mask
-    // carries a distinct relative-position bias for each Q head.
-    const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f &&
+    // GQA grouping normally shares a broadcast mask. The Inkling GQA=3
+    // path also supports one mask plane per Q head (one batch only); the
+    // kernel applies the plane offset per grouped head and pads 3 to 4.
+    bool per_head_mask_gqa_aligned = true;
+    for (const ggml_tensor * t : { Q, K, V, mask }) {
+        if (t == nullptr || ggml_is_quantized(t->type)) {
+            continue;
+        }
+        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                per_head_mask_gqa_aligned = false;
+                break;
+            }
+        }
+    }
+    const bool per_head_mask_gqa = mask && Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128 &&
+        mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(sycl::half) &&
+        mask->ne[0] >= K->ne[1] && mask->ne[1] >= Q->ne[1] &&
+        gqa_ratio == 3 && mask->ne[2] == Q->ne[2] && mask->ne[3] == 1 && Q->ne[3] == 1 &&
+        K->ne[2] == V->ne[2] && K->ne[3] == 1 && V->ne[3] == 1 && per_head_mask_gqa_aligned;
+    const bool use_gqa_opt = mask && (mask->ne[2] == 1 || per_head_mask_gqa) && max_bias == 0.0f &&
         Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     if constexpr (DV == 512) {
@@ -1207,6 +1258,14 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     }
 
     if constexpr (DV <= 256) {
+        // The TILE template uses even ncols2 variants. Pad GQA=3 to four
+        // columns; the kernel bounds-checks Q loads, mask loads, sinks and
+        // output stores for the padded lane while sharing the same K/V tile.
+        if (use_gqa_opt && gqa_ratio == 3) {
+            launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap>(ctx, dst);
+            return;
+        }
+
         if (use_gqa_opt && gqa_ratio % 8 == 0) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap>(ctx, dst);
             return;
