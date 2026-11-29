@@ -5806,6 +5806,64 @@ static bool ggml_sycl_mmid_gpu_sort_enabled() {
     return enabled;
 }
 
+template <int EPL>
+static sycl::event mmid_gpu_histogram_stage(
+        const char * ids_data, size_t ids_nb0, size_t ids_nb1,
+        int64_t n_ids, int64_t n_as, int64_t n_tokens, int64_t n_blocks,
+        int64_t block_tokens, size_t lanes, size_t staged_items,
+        int32_t * counts, int64_t total_hist_items, sycl::queue & q) {
+    return q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int32_t, 1> staged_ids(sycl::range<1>(staged_items), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_blocks * lanes), sycl::range<1>(lanes)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t block = item.get_group(0);
+                const size_t lane = item.get_local_id(0);
+                const int64_t token_begin = block * block_tokens;
+                const int64_t token_end = token_begin + block_tokens < n_tokens
+                    ? token_begin + block_tokens : n_tokens;
+                const size_t block_pairs = (size_t) (token_end - token_begin) * (size_t) n_ids;
+
+                for (size_t i = lane; i < block_pairs; i += lanes) {
+                    const int64_t token = token_begin + (int64_t) (i / (size_t) n_ids);
+                    const int64_t slot = (int64_t) (i % (size_t) n_ids);
+                    staged_ids[i] = *reinterpret_cast<const int32_t *>(
+                        ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
+                }
+                sycl::group_barrier(item.get_group());
+
+                // EPL is a compile-time constant, so the compiler can keep
+                // these private counters in registers and unroll the updates.
+                int32_t lane_counts[EPL] = {};
+                int32_t invalid = 0;
+                for (size_t i = 0; i < block_pairs; ++i) {
+                    const int32_t id = staged_ids[i];
+#pragma unroll
+                    for (int j = 0; j < EPL; ++j) {
+                        const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                        if (expert < n_as) {
+                            lane_counts[j] += (id == expert);
+                        }
+                    }
+                    if (lane == 0 && id != -1 && (id < 0 || id >= n_as)) {
+                        ++invalid;
+                    }
+                }
+
+#pragma unroll
+                for (int j = 0; j < EPL; ++j) {
+                    const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                    if (expert < n_as) {
+                        counts[block * n_as + expert] = lane_counts[j];
+                    }
+                }
+                if (lane == 0) {
+                    counts[(size_t) total_hist_items + (size_t) block] = invalid;
+                }
+            });
+    });
+}
+
 static bool mmid_gpu_counting_sort_rows(
         const ggml_tensor * ids, int64_t n_ids, int64_t n_as, int64_t n_tokens,
         int64_t n_routed_rows, mmid_row_mapping * row_mapping,
@@ -5863,44 +5921,46 @@ static bool mmid_gpu_counting_sort_rows(
     int32_t * offsets = expert_offsets.get();
     const int64_t total_hist_items = n_blocks * n_as;
 
-    // Each work-group stages one token block once, then counts one or more
-    // experts per work-item. This avoids reloading route IDs for every expert.
-    const sycl::event hist_event = q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<int32_t, 1> staged_ids(sycl::range<1>(staged_items), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>((size_t) n_blocks * lanes), sycl::range<1>(lanes)),
-            [=](sycl::nd_item<1> item) {
-                const int64_t block = item.get_group(0);
-                const size_t lane = item.get_local_id(0);
-                const int64_t token_begin = block * block_tokens;
-                const int64_t token_end = token_begin + block_tokens < n_tokens
-                    ? token_begin + block_tokens : n_tokens;
-                const size_t block_pairs = (size_t) (token_end - token_begin) * (size_t) n_ids;
-                for (size_t i = lane; i < block_pairs; i += lanes) {
-                    const int64_t token = token_begin + (int64_t) (i / (size_t) n_ids);
-                    const int64_t slot = (int64_t) (i % (size_t) n_ids);
-                    staged_ids[i] = *reinterpret_cast<const int32_t *>(
-                        ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
-                }
-                item.barrier(sycl::access::fence_space::local_space);
-
-                for (int64_t expert = (int64_t) lane; expert < n_as; expert += (int64_t) lanes) {
-                    int32_t count = 0;
-                    int32_t invalid = 0;
-                    for (size_t i = 0; i < block_pairs; ++i) {
-                        const int32_t id = staged_ids[i];
-                        count += (id == expert);
-                        if (expert == 0 && id != -1 && (id < 0 || id >= n_as)) {
-                            ++invalid;
-                        }
-                    }
-                    counts[block * n_as + expert] = count;
-                    if (expert == 0) {
-                        counts[(size_t) total_hist_items + (size_t) block] = invalid;
-                    }
-                }
-            });
-    });
+    // The engine builds a compile-time EPL kernel variant so each lane's
+    // expert counters are scalarized into registers. Specialize the small
+    // runtime range here rather than using a dynamically indexed private array.
+    sycl::event hist_event;
+    switch (experts_per_lane) {
+        case 1:
+            hist_event = mmid_gpu_histogram_stage<1>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 2:
+            hist_event = mmid_gpu_histogram_stage<2>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 3:
+            hist_event = mmid_gpu_histogram_stage<3>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 4:
+            hist_event = mmid_gpu_histogram_stage<4>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 5:
+            hist_event = mmid_gpu_histogram_stage<5>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 6:
+            hist_event = mmid_gpu_histogram_stage<6>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 7:
+            hist_event = mmid_gpu_histogram_stage<7>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        case 8:
+            hist_event = mmid_gpu_histogram_stage<8>(ids_data, ids_nb0, ids_nb1, n_ids, n_as,
+                n_tokens, n_blocks, block_tokens, lanes, staged_items, counts, total_hist_items, q);
+            break;
+        default:
+            return false;
+    }
 
     // Scan the expert totals and each expert's block counts in one work-group.
     const sycl::event scan_event = q.submit([&](sycl::handler & cgh) {
@@ -5991,7 +6051,7 @@ static bool mmid_gpu_counting_sort_rows(
                 int32_t row[max_experts_per_lane];
                 for (size_t j = 0; j < experts_per_lane; ++j) {
                     const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
-                    row[j] = counts[block * n_as + expert];
+                    row[j] = expert < n_as ? counts[block * n_as + expert] : 0;
                 }
 
                 // Walking the staged pairs in original order preserves the
