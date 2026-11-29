@@ -1380,8 +1380,9 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
         return false;
     }
 
-    // Upload one compact descriptor array. All descriptor storage remains alive
-    // through both launches, and the same in-order queue orders the copy first.
+    // Upload the descriptor array while the host-side vector is still alive.
+    // The host buffer is local to this function, so the copy must complete before
+    // returning or the asynchronous transfer could read freed/reused memory.
     std::vector<tile_desc> tiles;
     tiles.reserve(n_small_tiles + n_large_tiles);
     tiles.insert(tiles.end(), small_tiles.begin(), small_tiles.end());
@@ -1394,7 +1395,7 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
                       __func__, tiles.size() * sizeof(tile_desc));
         return false;
     }
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc))));
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
 
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
     if (n_small_tiles != 0) {
