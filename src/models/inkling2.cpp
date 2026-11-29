@@ -1,54 +1,7 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
-#include "ggml-backend.h"
-
 #include <cstdlib>
-#include <mutex>
-#include <set>
-#include <vector>
-
-// Fold the no-dynamic short-convolution residual and scale into the F32 weights:
-//   s * (cur + conv(x, w)) == conv(x, w')
-// where w'[k] = s*w[k], with s added to the final tap. Only mutate weights that
-// are already resident in a non-host backend buffer; host/mmap weights retain the
-// ordinary graph. INK_NO_CONV_FOLD=1 disables this graph optimisation.
-static bool inkling2_fold_conv_weights(ggml_tensor * w, float scale) {
-    static std::mutex mutex;
-    static std::set<const ggml_tensor *> folded;
-    static std::set<const ggml_tensor *> not_folded;
-    static const bool disabled = std::getenv("INK_NO_CONV_FOLD") != nullptr;
-
-    if (disabled || w->type != GGML_TYPE_F32 || w->buffer == nullptr || w->data == nullptr ||
-            w->ne[2] != 1 || w->ne[3] != 1) {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> lock(mutex);
-    if (folded.count(w)) {
-        return true;
-    }
-    if (not_folded.count(w)) {
-        return false;
-    }
-    if (ggml_backend_buffer_is_host(w->buffer) || !ggml_is_contiguous(w)) {
-        not_folded.insert(w);
-        return false;
-    }
-
-    const int64_t kernel = w->ne[0];
-    std::vector<float> values(ggml_nelements(w));
-    ggml_backend_tensor_get(w, values.data(), 0, ggml_nbytes(w));
-    for (int64_t channel = 0; channel < w->ne[1]; ++channel) {
-        for (int64_t tap = 0; tap < kernel; ++tap) {
-            values[channel*kernel + tap] = scale*values[channel*kernel + tap] +
-                    (tap == kernel - 1 ? scale : 0.0f);
-        }
-    }
-    ggml_backend_tensor_set(w, values.data(), 0, ggml_nbytes(w));
-    folded.insert(w);
-    return true;
-}
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
@@ -252,13 +205,6 @@ ggml_tensor * llama_model_inkling2::graph::convolve(ggml_tensor * cur, ggml_tens
                 (slot * mctx_cur->get_size() + mctx_cur->get_head()) * row_size + offset*state_cols*ggml_element_size(state));
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
     }
-    if (!dynamic && inkling2_fold_conv_weights(weight, 1.0f/sqrtf(kernel + 1))) {
-        // The residual cur and output scale are now part of the final convolution
-        // tap and the weight matrix, so no separate ADD or SCALE node is needed.
-        auto * folded_out = ggml_ssm_conv(ctx0, x, weight);
-        return ggml_reshape_2d(ctx0, folded_out, channels, n_tokens);
-    }
-
     auto * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, channels, n_tokens);
     if (dynamic) {
