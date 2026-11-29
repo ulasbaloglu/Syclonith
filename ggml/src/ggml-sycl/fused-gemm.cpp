@@ -1235,29 +1235,51 @@ static bool weight_prefetch_enabled() {
 static bool activation_prefetch_enabled() {
     static const bool value = [] {
         const char * e = std::getenv("GGML_SYCL_MOE_XMXG_PF_A");
-        // PF_A is an independent experiment: prefetch the next 32-K activation
-        // segment into L1 while the current segment's weights are decoded.
-        const bool enabled = e != nullptr && std::atoi(e) != 0;
+        // PF_A is experimental and disabled by default. Set to 1 explicitly
+        // to prefetch the next 32-K activation segment into L1.
+        constexpr bool default_enabled = false;
+        const bool enabled = e == nullptr ? default_enabled : std::atoi(e) != 0;
         GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MOE_XMXG_PF_A", enabled ? 1 : 0);
         return enabled;
     }();
     return value;
 }
 
-template <typename T, bool REORDERED, bool Q5, bool SUMMED> class small_kernel;
-template <typename T, bool REORDERED, bool Q5, bool SUMMED> class large_kernel;
-template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED>
+static bool ak16_enabled() {
+    static const bool value = [] {
+        const char * e = std::getenv("GGML_SYCL_MOE_XMXG_AK16");
+        // AK16 is an independent activation-load experiment and is opt-in.
+        // It loads each 8x16 A fragment directly from global memory per K16
+        // step instead of staging a full 32-K activation tile in SLM.
+        const bool enabled = e != nullptr && std::atoi(e) != 0;
+        GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MOE_XMXG_AK16", enabled ? 1 : 0);
+        return enabled;
+    }();
+    return value;
+}
+
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool AK16> class small_kernel;
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool AK16> class large_kernel;
+template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED, bool AK16>
 static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_base, size_t expert_stride,
                    const T * X, float * Y, int blocks, int ntiles, int N, int K,
                    const mmid_row_mapping * row_mapping, const float * route_weights,
                    int n_ids, float * sum_dst, bool prefetch_weights, bool prefetch_activations) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
-    constexpr int LDA = KS + 8, LDB = KS + 8;
+    constexpr int LDA = AK16 ? 24 : KS + 8, LDB = KS + 8;
+    // The A SLM slab is not needed in AK16 mode, except for a padded tail
+    // 8-row fragment. Keep enough space in the same allocation for the
+    // existing per-subgroup output scratch used by the epilogue.
+    constexpr size_t SCRATCH_BYTES = (size_t)(WG / SG) * 8 * TN * sizeof(float);
+    constexpr size_t SCRATCH_ELEMS = (SCRATCH_BYTES + sizeof(T) - 1) / sizeof(T);
+    constexpr size_t A_SLM_ELEMS = AK16
+        ? (BM * LDA > SCRATCH_ELEMS ? BM * LDA : SCRATCH_ELEMS)
+        : (size_t) BM * LDA;
     const int nb = N / BN;
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
+        sycl::local_accessor<T, 1> sa(A_SLM_ELEMS, h), sb(BN * LDB, h);
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1281,15 +1303,17 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
             T * pa = sa.template get_multi_ptr<sycl::access::decorated::no>().get();
             T * pb = sb.template get_multi_ptr<sycl::access::decorated::no>().get();
             for (int k0 = 0; k0 < K; k0 += KS) {
-                constexpr int VA = BM * KS / 8;
-                for (int v = lid; v < VA; v += WG) {
-                    const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
-                    if (r < rows) {
+                if constexpr (!AK16) {
+                    constexpr int VA = BM * KS / 8;
+                    for (int v = lid; v < VA; v += WG) {
+                        const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
+                        if (r < rows) {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
-                    } else {
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                        } else {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                        }
                     }
                 }
                 // PF_A=1: request the next 32-K activation segment in L1 while
@@ -1339,16 +1363,58 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                 }
                 it.barrier(sycl::access::fence_space::local_space);
                 for (int kk = 0; kk < KS; kk += 16) {
+                    // AK16 mirrors the engine's per-k16 activation fragment:
+                    // full 8-row fragments are loaded directly from global A,
+                    // one 16-K half at a time. Only the final partial/inactive
+                    // row groups use SLM padding, preventing reads past the
+                    // packed activation buffer. The SLM tail staging is reused
+                    // for the second half after the workgroup barrier below.
+                    if constexpr (AK16) {
+                        if (rows < BM) {
+                            constexpr int VA16 = BM * 2;
+                            for (int v = lid; v < VA16; v += WG) {
+                                const int r = v >> 1;
+                                const int c = (v & 1) * 8;
+                                const int row_group = (r >> 3) << 3;
+                                if (row_group + 8 > rows) {
+                                    if (r < rows) {
+#pragma unroll
+                                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + kk + c + j];
+                                    } else {
+#pragma unroll
+                                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                                    }
+                                }
+                            }
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                    }
                     mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                     mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
-                    for (int i = 0; i < C::MT; ++i)
-                        mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
-                                                   (sgm * C::MT * 8 + i * 8) * LDA + kk, LDA);
+                    for (int i = 0; i < C::MT; ++i) {
+                        const int row0 = sgm * C::MT * 8 + i * 8;
+                        if constexpr (AK16) {
+                            if (row0 + 8 <= rows) {
+                                auto ax = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                    sycl::access::decorated::no>(Xe + (size_t) row0 * K + k0 + kk);
+                                mx::joint_matrix_load(sg, am[i], ax, K);
+                            } else {
+                                mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                           (size_t) row0 * LDA, LDA);
+                            }
+                        } else {
+                            mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                       (size_t) row0 * LDA + kk, LDA);
+                        }
+                    }
                     for (int j = 0; j < C::NT; ++j)
                         mx::joint_matrix_load(sg, bm[j], sb.template get_multi_ptr<sycl::access::decorated::no>() +
                                                    (sgn * C::NT * TN + j * TN) * LDB + kk, LDB);
                     for (int i = 0; i < C::MT; ++i)
                         for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
+                    if constexpr (AK16) {
+                        if (rows < BM) it.barrier(sycl::access::fence_space::local_space);
+                    }
                 }
                 it.barrier(sycl::access::fence_space::local_space);
             }
@@ -1401,7 +1467,7 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
     });
 }
 
-template <class C, typename T, bool Q5, bool SUMMED>
+template <class C, typename T, bool Q5, bool SUMMED, bool AK16>
 static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void * src0_base,
                           size_t expert_stride, const T * X, float * Y, int blocks,
                           int ntiles, int N, int K, bool reordered,
@@ -1409,22 +1475,41 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
                           int n_ids, float * sum_dst, bool prefetch_weights, bool prefetch_activations) {
     if (reordered) {
         if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+            launch<C, small_kernel<T, true, Q5, SUMMED, AK16>, T, true, Q5, SUMMED, AK16>(q, tiles, src0_base, expert_stride,
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         } else {
-            launch<C, large_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+            launch<C, large_kernel<T, true, Q5, SUMMED, AK16>, T, true, Q5, SUMMED, AK16>(q, tiles, src0_base, expert_stride,
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         }
     } else {
         if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+            launch<C, small_kernel<T, false, Q5, SUMMED, AK16>, T, false, Q5, SUMMED, AK16>(q, tiles, src0_base, expert_stride,
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         } else {
-            launch<C, large_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+            launch<C, large_kernel<T, false, Q5, SUMMED, AK16>, T, false, Q5, SUMMED, AK16>(q, tiles, src0_base, expert_stride,
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         }
     }
 }
+
+template <class C, typename T, bool Q5, bool SUMMED>
+static void launch_layout_selected(sycl::queue & q, const tile_desc * tiles, const void * src0_base,
+                                   size_t expert_stride, const T * X, float * Y, int blocks,
+                                   int ntiles, int N, int K, bool reordered,
+                                   const mmid_row_mapping * row_mapping, const float * route_weights,
+                                   int n_ids, float * sum_dst, bool prefetch_weights,
+                                   bool prefetch_activations, bool use_ak16) {
+    if (use_ak16) {
+        launch_layout<C, T, Q5, SUMMED, true>(q, tiles, src0_base, expert_stride, X, Y, blocks,
+            ntiles, N, K, reordered, row_mapping, route_weights, n_ids, sum_dst,
+            prefetch_weights, prefetch_activations);
+    } else {
+        launch_layout<C, T, Q5, SUMMED, false>(q, tiles, src0_base, expert_stride, X, Y, blocks,
+            ntiles, N, K, reordered, row_mapping, route_weights, n_ids, sum_dst,
+            prefetch_weights, prefetch_activations);
+    }
+}
+
 template <typename T, bool SUMMED>
 static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                         const float * src1, float * dst, const int64_t * expert_row_offsets,
@@ -1513,23 +1598,24 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
     const bool prefetch_weights = weight_prefetch_enabled();
     const bool prefetch_activations = activation_prefetch_enabled();
+    const bool use_ak16 = ak16_enabled();
     if (n_small_tiles != 0) {
-        if (q5) launch_layout<small_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+        if (q5) launch_layout_selected<small_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
-        else    launch_layout<small_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations, use_ak16);
+        else    launch_layout_selected<small_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations, use_ak16);
     }
 
     if (n_large_tiles != 0) {
         const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
-        if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
+        if (q5) launch_layout_selected<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
-        else    launch_layout<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations, use_ak16);
+        else    launch_layout_selected<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations, use_ak16);
     }
     return true;
 }
