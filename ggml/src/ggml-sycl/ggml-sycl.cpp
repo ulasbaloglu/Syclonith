@@ -6546,7 +6546,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 if (fused_sum) {
                     double sum_device_ms = -1.0;
                     if (profile_sum) {
-                        const sycl::event sum_end_marker = ggml_sycl_mmid_profile_marker(*stream);
+                        sycl::event sum_end_marker = ggml_sycl_mmid_profile_marker(*stream);
                         // Profiling mode waits here so event timestamps are available. This
                         // deliberately serializes this diagnostic run; normal mode is untouched.
                         sum_end_marker.wait_and_throw();
@@ -6647,7 +6647,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
             double grouped_device_ms = -1.0;
             if (grouped_profile_started) {
-                const sycl::event grouped_end_marker = ggml_sycl_mmid_profile_marker(*stream);
+                sycl::event grouped_end_marker = ggml_sycl_mmid_profile_marker(*stream);
                 // Waiting is intentional only in MMID profiling mode. It makes the
                 // grouped kernel interval queryable without changing normal inference.
                 grouped_end_marker.wait_and_throw();
@@ -6705,7 +6705,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
         double per_expert_device_ms = -1.0;
         if (profile_per_expert) {
-            const sycl::event per_expert_end_marker = ggml_sycl_mmid_profile_marker(*stream);
+            sycl::event per_expert_end_marker = ggml_sycl_mmid_profile_marker(*stream);
             per_expert_end_marker.wait_and_throw();
             per_expert_device_ms = ggml_sycl_mmid_event_interval_ms(per_expert_begin_marker, per_expert_end_marker);
         }
