@@ -5804,18 +5804,124 @@ static bool ggml_sycl_mmid_gpu_sort_enabled() {
     return enabled;
 }
 
+// Detailed MMID timing is opt-in. When enabled, the DPCT queue manager creates
+// profiling-enabled queues and this path emits a bounded number of per-op
+// records. Profiling mode intentionally waits for grouped GEMM marker events;
+// do not use it for end-to-end throughput measurements.
+static bool ggml_sycl_mmid_profile_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("GGML_SYCL_MMID_PROFILE");
+        const bool value = e != nullptr && std::atoi(e) != 0;
+        if (value) {
+            GGML_LOG_INFO("[MMID-PROFILE] enabled; SYCL queue event profiling requested\n");
+            if (g_ggml_sycl_enable_graph) {
+                GGML_LOG_WARN("[MMID-PROFILE] command graphs are enabled; run diagnostics with GGML_SYCL_ENABLE_GRAPH=0\n");
+            }
+        }
+        return value;
+    }();
+    return enabled;
+}
+
+static uint64_t ggml_sycl_mmid_profile_next_call() {
+    static std::atomic<uint64_t> next_call{0};
+    return next_call.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Avoid flooding the server log when an MoE layer is evaluated once per
+// prompt chunk or token. The first 128 calls are detailed, then every 256th.
+static bool ggml_sycl_mmid_profile_log_call(uint64_t call) {
+    return call < 128 || (call % 256) == 0;
+}
+
+static bool ggml_sycl_mmid_queue_has_profiling(const sycl::queue & q) {
+    return q.has_property<sycl::property::queue::enable_profiling>() && q.is_in_order();
+}
+
+static bool ggml_sycl_mmid_event_timestamps(
+        const sycl::event & event, uint64_t & start_ns, uint64_t & end_ns) {
+    try {
+        start_ns = event.get_profiling_info<sycl::info::event_profiling::command_start>();
+        end_ns   = event.get_profiling_info<sycl::info::event_profiling::command_end>();
+        return end_ns >= start_ns;
+    } catch (const sycl::exception &) {
+        return false;
+    }
+}
+
+static double ggml_sycl_mmid_event_ms(const sycl::event & event) {
+    uint64_t start_ns = 0;
+    uint64_t end_ns = 0;
+    return ggml_sycl_mmid_event_timestamps(event, start_ns, end_ns)
+        ? (double) (end_ns - start_ns) / 1.0e6
+        : -1.0;
+}
+
+static double ggml_sycl_mmid_event_interval_ms(
+        const sycl::event & begin_marker, const sycl::event & end_marker) {
+    uint64_t begin_start_ns = 0;
+    uint64_t begin_end_ns = 0;
+    uint64_t end_start_ns = 0;
+    uint64_t end_end_ns = 0;
+    if (!ggml_sycl_mmid_event_timestamps(begin_marker, begin_start_ns, begin_end_ns) ||
+        !ggml_sycl_mmid_event_timestamps(end_marker, end_start_ns, end_end_ns) ||
+        end_end_ns < begin_end_ns) {
+        return -1.0;
+    }
+    return (double) (end_end_ns - begin_end_ns) / 1.0e6;
+}
+
+// An empty in-order queue command acts as a timestamp marker around a series
+// of kernels without inserting a host synchronization by itself. The interval
+// includes queue idle gaps between host submissions, not just kernel active time.
+static sycl::event ggml_sycl_mmid_profile_marker(sycl::queue & q) {
+    return q.submit([](sycl::handler & cgh) {
+        cgh.single_task([]() {});
+    });
+}
+
+struct ggml_sycl_mmid_sort_profile {
+    int64_t block_tokens = 0;
+    int64_t n_blocks = 0;
+    size_t lanes = 0;
+    int64_t active_experts = 0;
+    int64_t valid_rows = 0;
+    bool event_timing_available = false;
+    double histogram_ms = -1.0;
+    double scan_ms = -1.0;
+    double scatter_ms = -1.0;
+    double offset_copy_ms = -1.0;
+    double sort_queue_span_ms = -1.0;
+    double host_enqueue_ms = -1.0;
+    // q.wait() can also wait for earlier work already queued before the sorter.
+    double queue_wait_ms = -1.0;
+    double host_total_ms = -1.0;
+};
+
 static bool mmid_gpu_counting_sort_rows(
         const ggml_tensor * ids, int64_t n_ids, int64_t n_as, int64_t n_tokens,
         int64_t n_routed_rows, mmid_row_mapping * row_mapping,
         std::vector<int64_t> & expert_counts,
         std::vector<int64_t> & expert_row_offsets,
-        sycl::queue & q, ggml_sycl_pool & pool) {
+        sycl::queue & q, ggml_sycl_pool & pool,
+        ggml_sycl_mmid_sort_profile * profile = nullptr,
+        const char ** failure_reason = nullptr) {
+    if (failure_reason != nullptr) {
+        *failure_reason = nullptr;
+    }
+    const int64_t host_begin_us = profile != nullptr ? ggml_time_us() : 0;
+    const auto fail = [failure_reason](const char * reason) {
+        if (failure_reason != nullptr) {
+            *failure_reason = reason;
+        }
+        return false;
+    };
     if (ids == nullptr || ids->data == nullptr || row_mapping == nullptr || ids->type != GGML_TYPE_I32 ||
         n_ids <= 0 || n_ids > INT32_MAX || n_as <= 0 || n_tokens <= 0 || n_tokens > INT32_MAX ||
         n_routed_rows <= 0 || n_routed_rows > INT32_MAX || n_as > INT32_MAX ||
         ids->nb[0] != sizeof(int32_t) || ids->nb[1] == 0 ||
         ids->nb[1] < (size_t) n_ids * sizeof(int32_t) || (size_t) n_tokens > SIZE_MAX / ids->nb[1]) {
-        return false;
+        return fail("unsupported route tensor shape/layout");
     }
 
     const size_t local_mem_size = q.get_device().get_info<sycl::info::device::local_mem_size>();
@@ -5825,25 +5931,31 @@ static bool mmid_gpu_counting_sort_rows(
         block_tokens /= 2;
     }
     if ((uint64_t) block_tokens * (uint64_t) n_ids * sizeof(int32_t) > local_mem_size) {
-        return false;
+        return fail("route staging exceeds device local memory");
     }
     const size_t staged_items = (size_t) block_tokens * (size_t) n_ids;
     const size_t lanes = std::min<size_t>((size_t) n_as,
         std::min<size_t>(128, q.get_device().get_info<sycl::info::device::max_work_group_size>()));
     if (lanes == 0) {
-        return false;
+        return fail("device reports zero usable work-group lanes");
     }
     const int64_t n_blocks = (n_tokens + block_tokens - 1) / block_tokens;
     if (n_blocks <= 0 || (uint64_t) n_blocks > SIZE_MAX / (uint64_t) n_as ||
         (uint64_t) n_blocks * (uint64_t) n_as > SIZE_MAX / sizeof(int32_t) - (uint64_t) n_blocks) {
-        return false;
+        return fail("histogram allocation size overflow");
+    }
+
+    if (profile != nullptr) {
+        profile->block_tokens = block_tokens;
+        profile->n_blocks = n_blocks;
+        profile->lanes = lanes;
     }
 
     const size_t hist_items = (size_t) n_blocks * (size_t) n_as;
     ggml_sycl_pool_alloc<int32_t> block_counts(pool, hist_items + (size_t) n_blocks);
     ggml_sycl_pool_alloc<int32_t> expert_offsets(pool, (size_t) n_as + 1);
     if (block_counts.get() == nullptr || expert_offsets.get() == nullptr) {
-        return false;
+        return fail("temporary histogram/offset allocation failed");
     }
 
     const char * ids_data = (const char *) ids->data;
@@ -5974,11 +6086,35 @@ static bool mmid_gpu_counting_sort_rows(
     // Read back only the compact expert boundaries needed by the existing host
     // grouped-GEMM dispatcher. Route IDs and the per-row mapping stay on device.
     std::vector<int32_t> offsets_host((size_t) n_as + 1);
-    q.submit([&](sycl::handler & cgh) {
+    const sycl::event offset_copy_event = q.submit([&](sycl::handler & cgh) {
         cgh.depends_on(scatter_event);
         cgh.memcpy(offsets_host.data(), offsets, offsets_host.size() * sizeof(int32_t));
     });
+    const int64_t host_before_wait_us = profile != nullptr ? ggml_time_us() : 0;
     q.wait();
+    const int64_t host_after_wait_us = profile != nullptr ? ggml_time_us() : 0;
+
+    if (profile != nullptr) {
+        profile->host_enqueue_ms = (double) (host_before_wait_us - host_begin_us) / 1000.0;
+        profile->queue_wait_ms = (double) (host_after_wait_us - host_before_wait_us) / 1000.0;
+        profile->host_total_ms = (double) (host_after_wait_us - host_begin_us) / 1000.0;
+        profile->event_timing_available = ggml_sycl_mmid_queue_has_profiling(q);
+        if (profile->event_timing_available) {
+            profile->histogram_ms = ggml_sycl_mmid_event_ms(hist_event);
+            profile->scan_ms = ggml_sycl_mmid_event_ms(scan_event);
+            profile->scatter_ms = ggml_sycl_mmid_event_ms(scatter_event);
+            profile->offset_copy_ms = ggml_sycl_mmid_event_ms(offset_copy_event);
+            uint64_t hist_start_ns = 0;
+            uint64_t hist_end_ns = 0;
+            uint64_t copy_start_ns = 0;
+            uint64_t copy_end_ns = 0;
+            if (ggml_sycl_mmid_event_timestamps(hist_event, hist_start_ns, hist_end_ns) &&
+                ggml_sycl_mmid_event_timestamps(offset_copy_event, copy_start_ns, copy_end_ns) &&
+                copy_end_ns >= hist_start_ns) {
+                profile->sort_queue_span_ms = (double) (copy_end_ns - hist_start_ns) / 1.0e6;
+            }
+        }
+    }
 
     expert_row_offsets.resize((size_t) n_as + 1);
     expert_counts.resize((size_t) n_as);
@@ -5988,7 +6124,19 @@ static bool mmid_gpu_counting_sort_rows(
             expert_counts[expert] = offsets_host[(size_t) expert + 1] - offsets_host[(size_t) expert];
         }
     }
-    return expert_row_offsets.back() >= 0 && expert_row_offsets.back() <= n_routed_rows;
+    const bool valid = expert_row_offsets.back() >= 0 && expert_row_offsets.back() <= n_routed_rows;
+    if (profile != nullptr) {
+        profile->valid_rows = valid ? expert_row_offsets.back() : 0;
+        if (valid) {
+            for (int64_t expert = 0; expert < n_as; ++expert) {
+                profile->active_experts += expert_counts[expert] > 0;
+            }
+        }
+    }
+    if (!valid) {
+        return fail("invalid expert ID encountered or routed-row total exceeded allocation");
+    }
+    return true;
 }
 
 // Zero output rows corresponding to -1 route slots. This is the device-side
@@ -6087,9 +6235,23 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
+    const bool mmid_profile = ggml_sycl_mmid_profile_enabled();
+    const uint64_t mmid_profile_call = mmid_profile ? ggml_sycl_mmid_profile_next_call() : 0;
+    const bool mmid_profile_log = mmid_profile && ggml_sycl_mmid_profile_log_call(mmid_profile_call);
+    if (mmid_profile_log && !ggml_sycl_mmid_queue_has_profiling(*stream)) {
+        static std::atomic<bool> warned_queue_profile{false};
+        if (!warned_queue_profile.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[MMID-PROFILE] queue lacks in-order event profiling; device-stage timings will be unavailable\n");
+        }
+    }
 
     if (ne12 == 1 && !is_sum) {
         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
+            if (mmid_profile_log) {
+                GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " path=single-token-fused tokens=%" PRId64
+                              " top_k=%" PRId64 " experts=%" PRId64 "\n",
+                              mmid_profile_call, ids->ne[1], n_ids, n_as);
+            }
             return;
         }
     }
@@ -6120,7 +6282,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 GGML_ASSERT(ok || t == 0);
             }
             if (ok) {
+                if (mmid_profile_log) {
+                    GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " path=small-batch-fused tokens=%" PRId64
+                                  " top_k=%" PRId64 " experts=%" PRId64 " limit=%" PRId64 "\n",
+                                  mmid_profile_call, ne12, n_ids, n_as, mmid_small_batch);
+                }
                 return;
+            }
+            if (mmid_profile_log) {
+                GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " path=small-batch-refused tokens=%" PRId64
+                              " top_k=%" PRId64 " experts=%" PRId64 " limit=%" PRId64 "\n",
+                              mmid_profile_call, ne12, n_ids, n_as, mmid_small_batch);
             }
         }
     }
@@ -6134,12 +6306,34 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const bool route_size_fits = ids->ne[1] > 0 && n_ids > 0 &&
         ids->ne[1] <= INT32_MAX / n_ids;
     const int64_t n_routed_rows_total = route_size_fits ? ids->ne[1] * n_ids : INT64_MAX;
-    bool use_gpu_mmid_sort = (ne12 != 1 || is_sum) && ggml_sycl_mmid_gpu_sort_enabled() &&
-        ids->type == GGML_TYPE_I32 && n_as > 0 && n_as <= INT32_MAX &&
-        route_size_fits && n_routed_rows_total > 0;
+    const bool gpu_sort_requested = ggml_sycl_mmid_gpu_sort_enabled();
+    const char * gpu_sort_gate_reason = "eligible";
+    if (!gpu_sort_requested) {
+        gpu_sort_gate_reason = "disabled by GGML_SYCL_MMID_GPU_SORT";
+    } else if (ne12 == 1 && !is_sum) {
+        gpu_sort_gate_reason = "single-token non-sum operation";
+    } else if (ids->type != GGML_TYPE_I32) {
+        gpu_sort_gate_reason = "route IDs are not I32";
+    } else if (n_as <= 0 || n_as > INT32_MAX) {
+        gpu_sort_gate_reason = "expert count is outside supported range";
+    } else if (!route_size_fits || n_routed_rows_total <= 0) {
+        gpu_sort_gate_reason = "routed-row count is outside supported range";
+    }
+    bool use_gpu_mmid_sort = gpu_sort_requested && strcmp(gpu_sort_gate_reason, "eligible") == 0;
+
+    if (mmid_profile_log) {
+        GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " path=%s gate=%s ne12=%" PRId64
+                      " id_tokens=%" PRId64 " top_k=%" PRId64 " experts=%" PRId64
+                      " routed_rows=%" PRId64 " sum=%d type=%s\n",
+                      mmid_profile_call, use_gpu_mmid_sort ? "GPU-sort-selected" : "host-sort-selected",
+                      gpu_sort_gate_reason, ne12, ids->ne[1], n_ids, n_as, n_routed_rows_total,
+                      is_sum ? 1 : 0, ggml_type_name(src0->type));
+    }
 
     std::vector<char> ids_host;
+    double route_id_readback_ms = -1.0;
     if (!use_gpu_mmid_sort) {
+        const int64_t readback_begin_us = mmid_profile_log ? ggml_time_us() : 0;
         ids_host.resize(ggml_nbytes(ids));
         const char * ids_dev = (const char *) ids->data;
         SYCL_CHECK(CHECK_TRY_ERROR(
@@ -6148,6 +6342,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         // The legacy path consumes route IDs on the CPU. Keep its synchronization
         // and the host scheduling-buffer lifetime guarantee unchanged.
         SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+        if (mmid_profile_log) {
+            route_id_readback_ms = (double) (ggml_time_us() - readback_begin_us) / 1000.0;
+        }
     }
 
     ggml_tensor src0_row = *src0;
@@ -6222,13 +6419,40 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         int64_t n_valid_rows = 0;
         dev_row_mapping.alloc(n_routed_rows);
         if (use_gpu_mmid_sort) {
+            ggml_sycl_mmid_sort_profile sort_profile;
+            const char * sort_failure_reason = nullptr;
             if (!mmid_gpu_counting_sort_rows(ids, n_ids, n_as, ids->ne[1], n_routed_rows,
                                              dev_row_mapping.get(), expert_row_counts,
-                                             expert_row_offsets, *stream, ctx.pool())) {
-                GGML_LOG_WARN("%s: GPU MoE sort unavailable for this shape; falling back to host sort\n", __func__);
+                                             expert_row_offsets, *stream, ctx.pool(),
+                                             mmid_profile_log ? &sort_profile : nullptr,
+                                             &sort_failure_reason)) {
+                if (mmid_profile_log) {
+                    GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " path=GPU-sort-failed reason=%s\n",
+                                  mmid_profile_call,
+                                  sort_failure_reason != nullptr ? sort_failure_reason : "unknown");
+                }
+                gpu_sort_gate_reason = sort_failure_reason != nullptr ? sort_failure_reason : "GPU sorter rejected this shape";
+                GGML_LOG_WARN("%s: GPU MoE sort unavailable for this shape; falling back to host sort (%s)\n",
+                              __func__, sort_failure_reason != nullptr ? sort_failure_reason : "unknown reason");
                 use_gpu_mmid_sort = false;
             } else {
                 n_valid_rows = expert_row_offsets.back();
+                if (mmid_profile_log) {
+                    GGML_LOG_INFO(
+                        "[MMID-PROFILE] call=%" PRIu64 " sort=GPU tokens=%" PRId64 " top_k=%" PRId64
+                        " experts=%" PRId64 " active_experts=%" PRId64 " valid_rows=%" PRId64
+                        " blocks=%" PRId64 " block_tokens=%" PRId64 " lanes=%zu"
+                        " hist_ms=%.4f scan_ms=%.4f scatter_ms=%.4f offset_copy_ms=%.4f"
+                        " sort_queue_span_ms=%.4f host_enqueue_ms=%.4f queue_wait_ms=%.4f host_total_ms=%.4f"
+                        " event_timing=%s\n",
+                        mmid_profile_call, ids->ne[1], n_ids, n_as,
+                        sort_profile.active_experts, sort_profile.valid_rows,
+                        sort_profile.n_blocks, sort_profile.block_tokens, sort_profile.lanes,
+                        sort_profile.histogram_ms, sort_profile.scan_ms, sort_profile.scatter_ms,
+                        sort_profile.offset_copy_ms, sort_profile.sort_queue_span_ms,
+                        sort_profile.host_enqueue_ms, sort_profile.queue_wait_ms, sort_profile.host_total_ms,
+                        sort_profile.event_timing_available ? "enabled" : "unavailable");
+                }
             }
         }
         if (!use_gpu_mmid_sort) {
@@ -6236,17 +6460,42 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             // initial host transfer was intentionally skipped. Materialise route IDs
             // now before entering the unchanged CPU fallback.
             if (ids_host.empty()) {
+                const int64_t readback_begin_us = mmid_profile_log ? ggml_time_us() : 0;
                 ids_host.resize(ggml_nbytes(ids));
                 SYCL_CHECK(CHECK_TRY_ERROR(
                     stream->memcpy(ids_host.data(), (const char *) ids->data, ggml_nbytes(ids))));
                 SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+                if (mmid_profile_log) {
+                    route_id_readback_ms = (double) (ggml_time_us() - readback_begin_us) / 1000.0;
+                }
             }
+            const int64_t cpu_sort_begin_us = mmid_profile_log ? ggml_time_us() : 0;
             mmid_counting_sort_rows(ids, ids_host.data(), n_ids, n_as, n_routed_rows,
                                     expert_row_counts, expert_row_offsets, routed_row_src, skipped_row_dst);
+            const int64_t cpu_sort_end_us = mmid_profile_log ? ggml_time_us() : 0;
             n_valid_rows = (int64_t) routed_row_src.size();
+            double mapping_upload_submit_ms = -1.0;
             if (n_valid_rows > 0) {
+                const int64_t upload_begin_us = mmid_profile_log ? ggml_time_us() : 0;
                 SYCL_CHECK(CHECK_TRY_ERROR(
                         stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
+                if (mmid_profile_log) {
+                    mapping_upload_submit_ms = (double) (ggml_time_us() - upload_begin_us) / 1000.0;
+                }
+            }
+            if (mmid_profile_log) {
+                int64_t active_experts = 0;
+                for (int64_t expert = 0; expert < n_as; ++expert) {
+                    active_experts += expert_row_counts[expert] > 0;
+                }
+                GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " sort=host tokens=%" PRId64
+                              " top_k=%" PRId64 " experts=%" PRId64 " active_experts=%" PRId64
+                              " valid_rows=%" PRId64 " route_id_readback_ms=%.4f cpu_sort_ms=%.4f"
+                              " mapping_upload_submit_ms=%.4f reason=%s\n",
+                              mmid_profile_call, ids->ne[1], n_ids, n_as, active_experts, n_valid_rows,
+                              route_id_readback_ms,
+                              mmid_profile_log ? (double) (cpu_sort_end_us - cpu_sort_begin_us) / 1000.0 : -1.0,
+                              mapping_upload_submit_ms, gpu_sort_gate_reason);
             }
         }
 
@@ -6283,12 +6532,33 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             const bool src0_reordered = src0->extra &&
                 ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
             if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
+                const bool profile_sum = mmid_profile_log && ggml_sycl_mmid_queue_has_profiling(*stream);
+                sycl::event sum_begin_marker;
+                if (profile_sum) {
+                    sum_begin_marker = ggml_sycl_mmid_profile_marker(*stream);
+                }
                 fused_sum = ggml_sycl_grouped_xmxg_q4k_q5k_sum(
                     src0->type, src0_reordered, src0_original, nb02,
                     (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
                     expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
                     dev_row_mapping.get(), (const float *) route_weights->data, (int) n_ids, ne12,
                     (float *) dst_original, ctx.pool(), stream);
+                if (fused_sum) {
+                    double sum_device_ms = -1.0;
+                    if (profile_sum) {
+                        const sycl::event sum_end_marker = ggml_sycl_mmid_profile_marker(*stream);
+                        // Profiling mode waits here so event timestamps are available. This
+                        // deliberately serializes this diagnostic run; normal mode is untouched.
+                        sum_end_marker.wait_and_throw();
+                        sum_device_ms = ggml_sycl_mmid_event_interval_ms(sum_begin_marker, sum_end_marker);
+                    }
+                    if (mmid_profile_log) {
+                        GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64
+                                      " grouped_path=fused-down-sum-xmx queue_span_ms=%.4f event_timing=%s\n",
+                                      mmid_profile_call, sum_device_ms,
+                                      profile_sum ? "enabled" : "unavailable");
+                    }
+                }
             }
         }
         if (fused_sum) {
@@ -6342,6 +6612,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
 
         bool grouped = false;
+        bool grouped_xmx = false;
+        bool grouped_profile_started = false;
+        sycl::event grouped_begin_marker;
         if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
             // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
@@ -6352,15 +6625,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
             const bool src0_reordered =
                 src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-            bool xmxg = false;
+            const bool profile_grouped = mmid_profile_log && ggml_sycl_mmid_queue_has_profiling(*stream);
+            if (profile_grouped) {
+                grouped_begin_marker = ggml_sycl_mmid_profile_marker(*stream);
+                grouped_profile_started = true;
+            }
             if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
-                xmxg = ggml_sycl_grouped_xmxg_q4k_q5k(
+                grouped_xmx = ggml_sycl_grouped_xmxg_q4k_q5k(
                     src0->type, src0_reordered, src0_original, nb02,
                     (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
                     (float *) dst_contiguous.get(), expert_row_offsets.data(), n_as,
                     ne01, ne10, n_routed_rows, ctx.pool(), stream);
             }
-            grouped = xmxg;
+            grouped = grouped_xmx;
             if (!grouped) {
                 grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
                                                          (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
@@ -6368,15 +6645,36 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                                          expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
                                                          ctx.mmid_tile_schedule_host, ctx.pool(), stream);
             }
+            double grouped_device_ms = -1.0;
+            if (grouped_profile_started) {
+                const sycl::event grouped_end_marker = ggml_sycl_mmid_profile_marker(*stream);
+                // Waiting is intentional only in MMID profiling mode. It makes the
+                // grouped kernel interval queryable without changing normal inference.
+                grouped_end_marker.wait_and_throw();
+                grouped_device_ms = ggml_sycl_mmid_event_interval_ms(grouped_begin_marker, grouped_end_marker);
+            }
+            if (mmid_profile_log) {
+                const char * path = grouped_xmx ? "grouped-xmx-q4k-q5k" :
+                                    grouped ? "grouped-dequant-gemm" : "grouped-unavailable";
+                GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " grouped_path=%s queue_span_ms=%.4f event_timing=%s\n",
+                              mmid_profile_call, path, grouped_device_ms,
+                              grouped_profile_started ? "enabled" : "unavailable");
+            }
             if (g_ggml_sycl_debug &&
                 (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
                 GGML_LOG_INFO("SYCL MoE prefill: %s XMX path %s for %s\n",
-                              xmxg ? "large-tile grouped" : "existing grouped dequant-GEMM",
+                              grouped_xmx ? "large-tile grouped" : "existing grouped dequant-GEMM",
                               grouped ? "active" : "unavailable; using per-expert fallback",
                               src0->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K");
             }
         }
 
+        const bool profile_per_expert = !grouped && n_valid_rows > 0 && mmid_profile_log &&
+            ggml_sycl_mmid_queue_has_profiling(*stream);
+        sycl::event per_expert_begin_marker;
+        if (profile_per_expert) {
+            per_expert_begin_marker = ggml_sycl_mmid_profile_marker(*stream);
+        }
         for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
             const int64_t num_src1_rows = expert_row_counts[i02];
 
@@ -6404,6 +6702,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             dst_row.nb[3] = num_src1_rows*nb1;
 
             ggml_sycl_mul_mat(ctx, &src0_row, &src1_row, &dst_row);
+        }
+        double per_expert_device_ms = -1.0;
+        if (profile_per_expert) {
+            const sycl::event per_expert_end_marker = ggml_sycl_mmid_profile_marker(*stream);
+            per_expert_end_marker.wait_and_throw();
+            per_expert_device_ms = ggml_sycl_mmid_event_interval_ms(per_expert_begin_marker, per_expert_end_marker);
+        }
+        if (mmid_profile_log && !grouped && n_valid_rows > 0) {
+            GGML_LOG_INFO("[MMID-PROFILE] call=%" PRIu64 " grouped_path=per-expert-fallback queue_span_ms=%.4f event_timing=%s\n",
+                          mmid_profile_call, per_expert_device_ms,
+                          profile_per_expert ? "enabled" : "unavailable");
         }
 
         if (n_valid_rows > 0) {

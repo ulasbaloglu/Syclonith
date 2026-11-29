@@ -790,6 +790,20 @@ namespace dpct
      private:
       void clear_queues() { _queues.clear(); }
 
+      // Enable SYCL event profiling only for explicit diagnostics. Queue
+      // profiling is otherwise left disabled to avoid changing the normal
+      // inference path. The environment is read when the device queues are
+      // first created, so set GGML_SYCL_MMID_PROFILE before starting the
+      // process.
+      static bool should_enable_queue_profiling() {
+#ifdef DPCT_PROFILING_ENABLED
+        return true;
+#else
+        const char * e = std::getenv("GGML_SYCL_MMID_PROFILE");
+        return e != nullptr && std::atoi(e) != 0;
+#endif
+      }
+
       void init_queues() {
         _q_in_order =
             create_queue_impl(true, sycl::property::queue::in_order());
@@ -806,13 +820,14 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        _queues.push_back(sycl::queue(
-            *this, eh,
-            sycl::property_list(
-#ifdef DPCT_PROFILING_ENABLED
-                sycl::property::queue::enable_profiling(),
-#endif
-                properties...)));
+        if (should_enable_queue_profiling() && this->has(sycl::aspect::queue_profiling)) {
+          _queues.push_back(sycl::queue(
+              *this, eh,
+              sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
+        } else {
+          _queues.push_back(sycl::queue(
+              *this, eh, sycl::property_list(properties...)));
+        }
 
         return _queues.back();
       }
@@ -825,13 +840,14 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        _queues.push_back(sycl::queue(
-            device, eh,
-                        sycl::property_list(
-#ifdef DPCT_PROFILING_ENABLED
-                            sycl::property::queue::enable_profiling(),
-#endif
-                            properties...)));
+        if (should_enable_queue_profiling() && device.has(sycl::aspect::queue_profiling)) {
+          _queues.push_back(sycl::queue(
+              device, eh,
+              sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
+        } else {
+          _queues.push_back(sycl::queue(
+              device, eh, sycl::property_list(properties...)));
+        }
 
         return _queues.back();
       }
