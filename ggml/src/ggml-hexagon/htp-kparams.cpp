@@ -344,7 +344,7 @@ static bool htp_kparams_solve_flash_attn(
     const struct ggml_tensor * op,
     struct htp_fa_kernel_params * kparams
 ) {
-    if (opt_fa_select < 1) {
+    if (opt_fa_select < 1 || ggml_flash_attn_ext_has_indexed_bias(op)) {
         return false;
     }
 

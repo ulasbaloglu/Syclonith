@@ -2273,6 +2273,26 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_glu(params, tensor);
             } break;
+        case GGML_OP_REL_MASK:
+            {
+                ggml_compute_forward_rel_mask(params, tensor);
+            } break;
+        case GGML_OP_CLIP_NORM:
+            {
+                ggml_compute_forward_clip_norm(params, tensor);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                ggml_compute_forward_depth_mix(params, tensor);
+            } break;
+        case GGML_OP_LOOP_DOWN:
+            {
+                ggml_compute_forward_loop_down(params, tensor);
+            } break;
+        case GGML_OP_LOOP_GATE:
+            {
+                ggml_compute_forward_loop_gate(params, tensor);
+            } break;
         case GGML_OP_GET_REL_POS:
             {
                 ggml_compute_forward_get_rel_pos(params, tensor);
@@ -2320,6 +2340,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_DSV4_HC_POST:
             {
                 ggml_compute_forward_dsv4_hc_post(params, tensor);
+            } break;
+        case GGML_OP_TOP_K_MASK:
+            {
+                ggml_compute_forward_top_k_mask(params, tensor);
             } break;
         case GGML_OP_MAP_CUSTOM1:
             {
@@ -2504,6 +2528,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_TOP_K_MASK:
             {
                 n_tasks = n_threads;
             } break;
@@ -2557,6 +2582,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                case GGML_GLU_OP_SITU:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -2564,6 +2590,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                     GGML_ABORT("fatal error");
             }
             break;
+        case GGML_OP_REL_MASK:
+        case GGML_OP_CLIP_NORM:
+        case GGML_OP_DEPTH_MIX:
+        case GGML_OP_LOOP_DOWN:
+        case GGML_OP_LOOP_GATE:
+            {
+                n_tasks = n_threads;
+            } break;
         case GGML_OP_SILU_BACK:
         case GGML_OP_MUL:
         case GGML_OP_DIV:

@@ -588,6 +588,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_QSA_SELECT,
+        GGML_OP_TOP_K_MASK,
 
         GGML_OP_UNARY,
 
@@ -603,6 +604,13 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+
+        // Inkling 2 fused operations. Keep new ops appended.
+        GGML_OP_REL_MASK,
+        GGML_OP_CLIP_NORM,
+        GGML_OP_DEPTH_MIX,
+        GGML_OP_LOOP_DOWN,
+        GGML_OP_LOOP_GATE,
 
         GGML_OP_COUNT,
     };
@@ -642,6 +650,7 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1388,6 +1397,83 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             float                 limit);
+
+    // SITU(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) *
+    //                  (linear_beta > 0 ? linear_beta*tanh(up/linear_beta) : up)
+    GGML_API struct ggml_tensor * ggml_situ_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            float                 beta,
+            float                 linear_beta);
+
+    // Inkling 2 relative-position attention mask, fused to F16:
+    //   result[k, q, h] = mask[k, q] + table[h0 + h, clamp(idx[k, q]), q]
+    // table: F32 [n_head, n_rows, n_q] (arbitrary byte strides for its dimensions),
+    // idx: I32 [n_kv, n_q], mask: F16/F32 [n_kv, n_q], result: F16 [n_kv, n_q, n_h].
+    GGML_API struct ggml_tensor * ggml_rel_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            int                   h0,
+            int                   n_h);
+
+    // Same as ggml_rel_mask, additionally subtracting sink[h0 + h, q] before
+    // converting to F16. sink: optional F32 [n_head, n_q].
+    GGML_API struct ggml_tensor * ggml_rel_mask_sink(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * sink,
+            int                   h0,
+            int                   n_h);
+
+    // Inkling 2: clip each [ne0] row after optional per-channel scaling and
+    // optional per-token scaling. y[:, r, k] = t*xs/max(norm(xs), t)*tau[k],
+    // where xs = x[:, r, k]*s[:, r]. x is F32 [n, n_rows, n_tok] with
+    // contiguous elements within rows; s is optional contiguous F32 [n, n_rows];
+    // tau is optional contiguous F32 with n_tok elements.
+    GGML_API struct ggml_tensor * ggml_clip_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * tau,
+            float                 t);
+
+    // Inkling 2 depth mixing. Each state (blocks[:, s, t], then cur[:, t]) is
+    // RMS-normalized independently, scored against query[:, q], softmaxed over
+    // states, and combined as a weighted sum of the normalized states.
+    // query: F32 [n_embd, n_q], cur: F32 [n_embd, n_tokens],
+    // blocks: optional F32 [n_embd, n_blocks, n_tokens], n_blocks + 1 <= 8.
+    // result: F32 [n_embd, n_q, n_tokens].
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * query,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * blocks,
+            float                 eps,
+            float                 scale);
+
+    // Loop controller projections for Inkling 2.
+    // loop_down: separate RMS-normalised x and m projections, with w [2*n, r].
+    GGML_API struct ggml_tensor * ggml_loop_down(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * m,
+            struct ggml_tensor  * w,
+            float                 eps);
+
+    // loop_gate: output[i,t] = (1 - tanh(forget[:,i] . h[:,t]))*cur[i,t]
+    //                         + tanh(gain[:,i] . h[:,t])*msg[i,t].
+    GGML_API struct ggml_tensor * ggml_loop_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(
@@ -2563,6 +2649,18 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // True when FLASH_ATTN_EXT carries an indexed relative-position bias table.
+    GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
+
+    // Add table[indices[key, query], head, query] to the F16 attention mask.
+    // table: F32 [n_bins, n_head_q, n_query_total]
+    // indices: I32 [n_kv, n_query_total], with queries flattened in stream order.
+    // Every index must be in [0, n_bins); callers may reserve a final sentinel bin.
+    GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * indices);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,
@@ -2859,6 +2957,20 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // top-k sparse attention mask: keep mask cells of live picks and extra cells, set the rest to -inf
+    // mask: [n_kv, m1, m2, m3] f16/f32, broadcast to top_k rows
+    // top_k: [n_top, ne1, ne2, ne3] i32
+    // score: [n_pick, ne1, ne2, ne3] f32, optional; picks with score == -inf are ignored
+    // blocks: [n_blk, n_pick] i32, optional; maps picks to mask cells
+    // extra: [n_extra, ne1, ne2, ne3] i32, optional; additional cells to keep
+    GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
 
     // custom operators
 

@@ -85,6 +85,10 @@
 #include "ggml-sycl/sycl_hw.hpp"
 #include "ggml-sycl/ssm_scan.hpp"
 #include "ggml-sycl/fill.hpp"
+#include "ggml-sycl/rel-mask.hpp"
+#include "ggml-sycl/clip-norm.hpp"
+#include "ggml-sycl/depth-mix.hpp"
+#include "ggml-sycl/loop-ctrl.hpp"
 #include "ggml-sycl/cumsum.hpp"
 #include "ggml-sycl/diag.hpp"
 #include "ggml-sycl/opt-step.hpp"
@@ -6454,6 +6458,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
                 case GGML_GLU_OP_GEGLU_QUICK:
                     ggml_sycl_geglu_quick(ctx, dst);
                     break;
+                case GGML_GLU_OP_SITU:
+                    ggml_sycl_situ(ctx, dst);
+                    break;
                 default:
                     return false;
             }
@@ -6633,6 +6640,21 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             break;
         case GGML_OP_ARANGE:
             ggml_sycl_arange(ctx, dst);
+            break;
+        case GGML_OP_REL_MASK:
+            ggml_sycl_rel_mask(ctx, dst);
+            break;
+        case GGML_OP_CLIP_NORM:
+            ggml_sycl_clip_norm(ctx, dst);
+            break;
+        case GGML_OP_DEPTH_MIX:
+            ggml_sycl_depth_mix(ctx, dst);
+            break;
+        case GGML_OP_LOOP_DOWN:
+            ggml_sycl_loop_down(ctx, dst);
+            break;
+        case GGML_OP_LOOP_GATE:
+            ggml_sycl_loop_gate(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_sycl_flash_attn_ext(ctx, dst);
@@ -7446,6 +7468,17 @@ static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_
     return nullptr;
 }
 
+static bool ggml_sycl_loop_gate_device_supported(int device, int64_t rank) {
+    if (rank <= 0 || rank > 256) {
+        return false;
+    }
+    const auto & sycl_device = dpct::dev_mgr::instance().get_device(device);
+    const auto subgroup_sizes = sycl_device.get_info<sycl::info::device::sub_group_sizes>();
+    return std::find(subgroup_sizes.begin(), subgroup_sizes.end(), size_t(16)) != subgroup_sizes.end() &&
+           sycl_device.get_info<sycl::info::device::max_work_group_size>() >= 256 &&
+           sycl_device.get_info<sycl::info::device::local_mem_size>() >= (size_t) rank*sizeof(float);
+}
+
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
@@ -7507,6 +7540,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                case GGML_GLU_OP_SITU:
                     // the fused GLU kernels only have f32/f16 instantiations
                     return ggml_is_contiguous_1(op->src[0]) &&
                            (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
@@ -7875,8 +7909,55 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return true;
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
+        case GGML_OP_REL_MASK:
+            return op->type == GGML_TYPE_F16 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_I32 &&
+                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
+                   op->ne[0] > 0 && op->ne[1] > 0 && op->ne[2] > 0;
+        case GGML_OP_CLIP_NORM:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]))) &&
+                   (!op->src[2] || (op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]))) &&
+                   op->ne[0] > 0 && op->ne[1] > 0 && op->ne[2] > 0;
+        case GGML_OP_DEPTH_MIX:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1] && op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) &&
+                   op->src[0]->ne[0] == op->src[1]->ne[0] && op->src[0]->ne[1] > 0 &&
+                   op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+                   op->src[1]->ne[1] > 0 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                   (!op->src[2] || (op->src[2]->type == GGML_TYPE_F32 && op->src[2]->nb[0] == sizeof(float) &&
+                       op->src[2]->ne[0] == op->src[0]->ne[0] && op->src[2]->ne[1] + 1 <= 8 &&
+                       op->src[2]->ne[2] == op->src[1]->ne[1] && op->src[2]->ne[3] == 1)) &&
+                   op->ne[0] == op->src[0]->ne[0] && op->ne[1] == op->src[0]->ne[1] &&
+                   op->ne[2] == op->src[1]->ne[1] && op->ne[3] == 1;
+        case GGML_OP_LOOP_DOWN:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] && op->src[1] && op->src[2] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] == op->src[1]->ne[0] && op->src[0]->ne[1] == op->src[1]->ne[1] &&
+                   op->src[2]->ne[0] == 2*op->src[0]->ne[0] && op->src[2]->ne[1] == op->ne[0] &&
+                   op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) && ggml_is_contiguous(op->src[2]) &&
+                   op->ne[1] > 0 && op->ne[0] > 0 &&
+                   dpct::dev_mgr::instance().get_device(device).get_info<sycl::info::device::max_work_group_size>() >= 256;
+        case GGML_OP_LOOP_GATE:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->src[4] &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[3]->type == GGML_TYPE_F32 && op->src[4]->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] == op->src[1]->ne[0] && op->src[0]->ne[0] == op->src[2]->ne[0] &&
+                   op->src[1]->ne[1] == op->src[2]->ne[1] && op->src[3]->ne[0] == op->src[1]->ne[1] &&
+                   op->src[4]->ne[0] == op->src[3]->ne[0] && op->src[0]->ne[1] == op->src[3]->ne[1] &&
+                   op->src[4]->ne[1] == op->src[3]->ne[1] &&
+                   op->src[0]->nb[0] == sizeof(float) && op->src[3]->nb[0] == sizeof(float) && op->src[4]->nb[0] == sizeof(float) &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]) &&
+                   op->src[0]->ne[0] <= 256 && op->ne[0] > 0 && op->ne[1] > 0 &&
+                   ggml_sycl_loop_gate_device_supported(device, op->src[0]->ne[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            return ggml_sycl_flash_attn_ext_supported(device, op);
+            // Indexed bias is not yet implemented by the SYCL FATTN kernels.
+            return !ggml_flash_attn_ext_has_indexed_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
         default:
             return false;
     }

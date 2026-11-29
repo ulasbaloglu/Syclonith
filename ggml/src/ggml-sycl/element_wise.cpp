@@ -391,6 +391,26 @@ static void unary_gated_op_flat_kernel(const T * x, const T * g, T * dst, const 
 }
 
 template<typename T, typename F>
+static void binary_gated_op_flat_kernel(const T * gate, const T * up, T * dst, const uint64_t k,
+                                        const sycl::nd_item<1> & item_ct1, F func) {
+    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+        dst[i] = static_cast<T>(func(static_cast<float>(gate[i]), static_cast<float>(up[i])));
+    }
+}
+
+template<typename T, typename F>
+static void binary_gated_op_generic_kernel(
+        const T * gate, const T * up, T * dst, const uint64_t k, const sycl::uint3 n_fd,
+        const uint64_t o0, const uint64_t o1, const sycl::nd_item<1> & item_ct1, F func) {
+    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
+        const sycl::uint2 rc = fast_div_modulo((uint32_t) i, n_fd);
+        const int64_t j0 = rc.x() * o0 + rc.y();
+        const int64_t j1 = rc.x() * o1 + rc.y();
+        dst[i] = static_cast<T>(func(static_cast<float>(gate[j0]), static_cast<float>(up[j1])));
+    }
+}
+
+template<typename T, typename F>
 static void unary_gated_op_generic_kernel(
         const T * x,
         const T * g,
@@ -1035,6 +1055,40 @@ static inline void ggml_sycl_op_swiglu(ggml_backend_sycl_context & ctx, ggml_ten
     });
 }
 
+static inline void ggml_sycl_op_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float linear_beta = ggml_get_op_params_f32(dst, 3);
+    GGML_ASSERT(beta > 0.0f);
+    const float beta_inv = 1.0f / beta;
+    const float linear_beta_inv = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;
+
+    ggml_sycl_detail::dispatch_ggml_sycl_op_fused_glu(ctx, dst,
+        [=](const auto * gate, const auto * up, auto * out, uint64_t k, uint64_t n,
+            uint64_t o0, uint64_t o1, queue_ptr stream) {
+            const uint32_t num_blocks = (uint32_t) ceil_div(k, SYCL_GLU_BLOCK_SIZE);
+            const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                                 sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+            const auto situ = [=](float g, float u) {
+                const float gate_act = beta * sycl::tanh(g * beta_inv) * (1.0f / (1.0f + sycl::exp(-g)));
+                const float up_act = linear_beta > 0.0f ? linear_beta * sycl::tanh(u * linear_beta_inv) : u;
+                return gate_act * up_act;
+            };
+
+            if (o0 == n && o1 == n) {
+                stream->parallel_for(launch_range,
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        binary_gated_op_flat_kernel(gate, up, out, k, item_ct1, situ);
+                    });
+            } else {
+                const sycl::uint3 n_fd = init_fastdiv_values((uint32_t) n);
+                stream->parallel_for(launch_range,
+                    [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        binary_gated_op_generic_kernel(gate, up, out, k, n_fd, o0, o1, item_ct1, situ);
+                    });
+            }
+        });
+}
+
 // Hands `launch` the functor for the unary op of a fused unary chain. Anything else
 // ggml_sycl_can_fuse() has already declined, so the default is a dispatcher bug.
 template<typename F>
@@ -1465,6 +1519,11 @@ void ggml_sycl_reglu(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 void ggml_sycl_swiglu(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_swiglu(ctx, dst);
+}
+
+void ggml_sycl_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+    ggml_sycl_op_situ(ctx, dst);
 }
 
 void ggml_sycl_swiglu_oai(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
