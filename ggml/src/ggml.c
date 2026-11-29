@@ -1116,9 +1116,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
     "REL_MASK",
     "CLIP_NORM",
+    "DEPTH_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1236,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
     "rel_mask(table, idx, mask, sink)",
     "clip_norm(x, s, tau)",
+    "depth_mix(query, cur, blocks)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3256,6 +3258,43 @@ struct ggml_tensor * ggml_clip_norm(
     result->src[0] = x;
     result->src[1] = s;
     result->src[2] = tau;
+    return result;
+}
+
+// ggml_depth_mix
+
+struct ggml_tensor * ggml_depth_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * query,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * blocks,
+        float                 eps,
+        float                 scale) {
+    GGML_ASSERT(query != NULL && query->type == GGML_TYPE_F32);
+    GGML_ASSERT(cur != NULL && cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(query->ne[0] > 0 && query->ne[1] > 0);
+    GGML_ASSERT(query->ne[2] == 1 && query->ne[3] == 1 && query->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->ne[0] == query->ne[0] && cur->ne[1] > 0);
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1 && cur->nb[0] == sizeof(float));
+    GGML_ASSERT(query->nb[1] % sizeof(float) == 0 && cur->nb[1] % sizeof(float) == 0);
+    GGML_ASSERT(isfinite(eps) && eps > 0.0f);
+    GGML_ASSERT(isfinite(scale));
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_F32 && blocks->ne[0] == query->ne[0]);
+        GGML_ASSERT(blocks->ne[1] + 1 <= 8 && blocks->ne[2] == cur->ne[1] && blocks->ne[3] == 1);
+        GGML_ASSERT(blocks->nb[0] == sizeof(float));
+        GGML_ASSERT(blocks->nb[1] % sizeof(float) == 0 && blocks->nb[2] % sizeof(float) == 0);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
+            query->ne[0], query->ne[1], cur->ne[1]);
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_f32(result, 1, scale);
+    result->op = GGML_OP_DEPTH_MIX;
+    result->src[0] = query;
+    result->src[1] = cur;
+    result->src[2] = blocks;
     return result;
 }
 

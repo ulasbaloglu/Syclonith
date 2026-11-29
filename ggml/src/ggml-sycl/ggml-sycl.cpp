@@ -87,6 +87,7 @@
 #include "ggml-sycl/fill.hpp"
 #include "ggml-sycl/rel-mask.hpp"
 #include "ggml-sycl/clip-norm.hpp"
+#include "ggml-sycl/depth-mix.hpp"
 #include "ggml-sycl/cumsum.hpp"
 #include "ggml-sycl/diag.hpp"
 #include "ggml-sycl/opt-step.hpp"
@@ -6645,6 +6646,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_CLIP_NORM:
             ggml_sycl_clip_norm(ctx, dst);
             break;
+        case GGML_OP_DEPTH_MIX:
+            ggml_sycl_depth_mix(ctx, dst);
+            break;
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_sycl_flash_attn_ext(ctx, dst);
             break;
@@ -7899,6 +7903,18 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                    (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]))) &&
                    (!op->src[2] || (op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]))) &&
                    op->ne[0] > 0 && op->ne[1] > 0 && op->ne[2] > 0;
+        case GGML_OP_DEPTH_MIX:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1] && op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) &&
+                   op->src[0]->ne[0] == op->src[1]->ne[0] && op->src[0]->ne[1] > 0 &&
+                   op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+                   op->src[1]->ne[1] > 0 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                   (!op->src[2] || (op->src[2]->type == GGML_TYPE_F32 && op->src[2]->nb[0] == sizeof(float) &&
+                       op->src[2]->ne[0] == op->src[0]->ne[0] && op->src[2]->ne[1] + 1 <= 8 &&
+                       op->src[2]->ne[2] == op->src[1]->ne[1] && op->src[2]->ne[3] == 1)) &&
+                   op->ne[0] == op->src[0]->ne[0] && op->ne[1] == op->src[0]->ne[1] &&
+                   op->ne[2] == op->src[1]->ne[1] && op->ne[3] == 1;
         case GGML_OP_FLASH_ATTN_EXT:
             // Indexed bias is not yet implemented by the SYCL FATTN kernels.
             return !ggml_flash_attn_ext_has_indexed_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);

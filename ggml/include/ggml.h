@@ -608,6 +608,7 @@ extern "C" {
         // Inkling 2 fused operations. Keep new ops appended.
         GGML_OP_REL_MASK,
         GGML_OP_CLIP_NORM,
+        GGML_OP_DEPTH_MIX,
 
         GGML_OP_COUNT,
     };
@@ -1438,6 +1439,20 @@ extern "C" {
             struct ggml_tensor  * s,
             struct ggml_tensor  * tau,
             float                 t);
+
+    // Inkling 2 depth mixing. Each state (blocks[:, s, t], then cur[:, t]) is
+    // RMS-normalized independently, scored against query[:, q], softmaxed over
+    // states, and combined as a weighted sum of the normalized states.
+    // query: F32 [n_embd, n_q], cur: F32 [n_embd, n_tokens],
+    // blocks: optional F32 [n_embd, n_blocks, n_tokens], n_blocks + 1 <= 8.
+    // result: F32 [n_embd, n_q, n_tokens].
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * query,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * blocks,
+            float                 eps,
+            float                 scale);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(

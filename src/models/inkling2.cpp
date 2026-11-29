@@ -1,6 +1,8 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+#include <cstdlib>
+
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -143,6 +145,30 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
 
 // Attention over depth: mix the earlier block outputs and cur with learned queries.
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    static const bool old_mix = std::getenv("INK_OLD_MIX") != nullptr;
+    if (!old_mix && query->type == GGML_TYPE_F32 && blocks.size() + 1 <= 8) {
+        // One DEPTH_MIX op replaces concat + RMS norm + query repeat + QK matmul
+        // + softmax + transpose/contiguous + weighted-state matmul.
+        // The order of the states is immaterial to the softmax-weighted sum.
+        ggml_tensor * stacked = nullptr;
+        if (!blocks.empty()) {
+            const auto it = depth_mix_stacks.find(blocks);
+            if (it != depth_mix_stacks.end()) {
+                stacked = it->second;
+            } else {
+                for (ggml_tensor * block : blocks) {
+                    ggml_tensor * b = ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens);
+                    stacked = stacked ? ggml_concat(ctx0, stacked, b, 1) : b;
+                }
+                depth_mix_stacks.emplace(blocks, stacked);
+            }
+        }
+        return ggml_depth_mix(ctx0, query,
+                ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
+                stacked, 1e-6f, 1.0f/sqrtf(n_embd));
+    }
+
+    // Reference graph path, retained for A/B testing and unsupported dimensions.
     // [norm(b_n-1), ..., norm(b_0), norm(cur)]
     auto * states = mix_stack({cur});
     if (!blocks.empty()) {

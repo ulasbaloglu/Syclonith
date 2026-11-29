@@ -3890,6 +3890,76 @@ void ggml_compute_forward_clip_norm(
     }
 }
 
+// ggml_compute_forward_depth_mix
+
+void ggml_compute_forward_depth_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * query  = dst->src[0];
+    const ggml_tensor * cur    = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const float eps   = ggml_get_op_params_f32(dst, 0);
+    const float scale = ggml_get_op_params_f32(dst, 1);
+    const int64_t n_embd   = query->ne[0];
+    const int64_t n_q      = query->ne[1];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t k        = blocks ? blocks->ne[1] : 0;
+    const int64_t n_states = k + 1;
+
+    GGML_ASSERT(n_states <= 8);
+
+    float r[8];
+    float logits[8];
+    float weights[8];
+    const float * states[8];
+
+    for (int64_t row = params->ith; row < n_q*n_tokens; row += params->nth) {
+        const int64_t q = row % n_q;
+        const int64_t t = row / n_q;
+        const float * qv = (const float *) ((const char *) query->data + q*query->nb[1]);
+
+        float max_logit = -INFINITY;
+        for (int64_t s = 0; s < n_states; ++s) {
+            states[s] = s < k
+                ? (const float *) ((const char *) blocks->data + s*blocks->nb[1] + t*blocks->nb[2])
+                : (const float *) ((const char *) cur->data + t*cur->nb[1]);
+
+            ggml_float sum_sq = 0.0;
+            ggml_float dot = 0.0;
+            for (int64_t e = 0; e < n_embd; ++e) {
+                const float x = states[s][e];
+                sum_sq += (ggml_float) x*x;
+                dot += (ggml_float) x*qv[e];
+            }
+            r[s] = 1.0f / sqrtf((float) (sum_sq/n_embd) + eps);
+            logits[s] = scale*r[s]*(float) dot;
+            max_logit = std::max(max_logit, logits[s]);
+        }
+
+        float denom = 0.0f;
+        for (int64_t s = 0; s < n_states; ++s) {
+            weights[s] = expf(logits[s] - max_logit);
+            denom += weights[s];
+        }
+        for (int64_t s = 0; s < n_states; ++s) {
+            weights[s] = (weights[s] / denom) * r[s];
+        }
+
+        float * out = (float *) ((char *) dst->data + q*dst->nb[1] + t*dst->nb[2]);
+        for (int64_t e = 0; e < n_embd; ++e) {
+            float acc = 0.0f;
+            for (int64_t s = 0; s < n_states; ++s) {
+                acc += weights[s] * states[s][e];
+            }
+            out[e] = acc;
+        }
+    }
+}
+
+
 // ggml_compute_forward_rel_mask
 void ggml_compute_forward_rel_mask(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * table = dst->src[0];

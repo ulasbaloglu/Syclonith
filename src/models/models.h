@@ -2282,7 +2282,8 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * distances[2] = {};
         ggml_tensor * tau = nullptr;
         // Graph-local caches for normalized residual stacks and zero attention sinks.
-        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
+        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;       // normalized stacks for legacy fallback
+        std::map<std::vector<ggml_tensor *>, ggml_tensor *> depth_mix_stacks; // raw block stacks for DEPTH_MIX
         std::map<int64_t, ggml_tensor *> zero_sinks;
         const llama_model & model;
     };

@@ -10796,6 +10796,44 @@ struct test_clip_norm : public test_case {
     }
 };
 
+// GGML_OP_DEPTH_MIX (Inkling 2)
+struct test_depth_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_q;
+    const int64_t n_tokens;
+    const int64_t n_blocks;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_q, n_tokens, n_blocks);
+    }
+
+    test_depth_mix(int64_t n_embd = 2304, int64_t n_q = 3, int64_t n_tokens = 8, int64_t n_blocks = 5)
+        : n_embd(n_embd), n_q(n_q), n_tokens(n_tokens), n_blocks(n_blocks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_q);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * blocks = n_blocks ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_blocks, n_tokens) : nullptr;
+        ggml_set_name(query, "query");
+        ggml_set_name(cur, "cur");
+        if (blocks) ggml_set_name(blocks, "blocks");
+        ggml_tensor * out = ggml_depth_mix(ctx, query, cur, blocks, 1e-6f, 1.0f/std::sqrt((float)n_embd));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor != nullptr; tensor = ggml_get_next_tensor(ctx, tensor)) {
+            init_tensor_uniform(tensor, -2.0f, 2.0f);
+        }
+    }
+
+    double max_nmse_err() override {
+        // SYCL uses parallel FP32 reductions; tolerate expected reduction-order drift.
+        return 2e-5;
+    }
+};
+
 struct test_generic_op : public test_case {
     const ggml_op op;
     const ggml_type type;
@@ -14167,6 +14205,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Inkling 2 fused depth mixing: no prior blocks, decode/prompt, and maximum state count.
+    test_cases.emplace_back(new test_depth_mix(2304, 1, 1, 0));
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 2));
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 8, 5));
+    test_cases.emplace_back(new test_depth_mix(2304, 1, 32, 7));
+    test_cases.emplace_back(new test_depth_mix(4096, 2, 2, 3)); // generic SYCL path for rows > 3072
+    test_cases.emplace_back(new test_depth_mix(128, 3, 4, 1));
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -14760,6 +14806,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_clip_norm({200, 3, 2}, with_s, with_tau, 1000.0f));
         }
     }
+
+    // Inkling 2 fused depth mixing: production embedding and query shapes.
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 256, 5));
 
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
     // production shape (strided qkv views) -- perf-mode only, the eval list has its own
