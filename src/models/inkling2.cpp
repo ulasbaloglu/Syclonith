@@ -289,9 +289,16 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     return cur;
 }
 
-ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-        ggml_tensor * messages, const loop_layer * loop) {
+ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit, ggml_tensor * cur,
+        std::vector<ggml_tensor *> & blocks, ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
+    GGML_ASSERT(visit >= 0 && visit < n_layer);
+
+    // DFlash target_layer_ids for Inkling2 refer to executed block visits, not
+    // just the physical weight layer or the cache slot used by a loop pass.
+    // Capture the state entering this visit (visit 0 is the normalized embedding).
+    res->t_layer_inp[visit] = cur;
+    cb(cur, "layer_inp", visit);
     auto message = [&](int ctrl) {
         return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
     };
@@ -414,6 +421,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    // Inkling2's final DFlash feature is the post-output-norm hidden state.
+    // Keep all token rows here; out_ids below may crop the ordinary model output.
+    GGML_ASSERT(n_layer >= 0 && n_layer <= LLAMA_MAX_LAYERS);
+    res->t_layer_inp[n_layer] = cur;
+    cb(cur, "layer_inp_final", n_layer);
+
     if (out_ids) {
         cur = ggml_get_rows(ctx0, cur, out_ids);
     }
@@ -434,7 +448,7 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < n_layer; ++il) {
-        cur = build_layer(il, il, cur, blocks);
+        cur = build_layer(il, il, il, cur, blocks);
     }
     build_output(cur, blocks);
 }
