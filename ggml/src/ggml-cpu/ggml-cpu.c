@@ -2285,6 +2285,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_depth_mix(params, tensor);
             } break;
+        case GGML_OP_LOOP_DOWN:
+            {
+                ggml_compute_forward_loop_down(params, tensor);
+            } break;
+        case GGML_OP_LOOP_GATE:
+            {
+                ggml_compute_forward_loop_gate(params, tensor);
+            } break;
         case GGML_OP_GET_REL_POS:
             {
                 ggml_compute_forward_get_rel_pos(params, tensor);
@@ -2585,6 +2593,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_REL_MASK:
         case GGML_OP_CLIP_NORM:
         case GGML_OP_DEPTH_MIX:
+        case GGML_OP_LOOP_DOWN:
+        case GGML_OP_LOOP_GATE:
             {
                 n_tasks = n_threads;
             } break;

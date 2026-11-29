@@ -609,6 +609,8 @@ extern "C" {
         GGML_OP_REL_MASK,
         GGML_OP_CLIP_NORM,
         GGML_OP_DEPTH_MIX,
+        GGML_OP_LOOP_DOWN,
+        GGML_OP_LOOP_GATE,
 
         GGML_OP_COUNT,
     };
@@ -1453,6 +1455,25 @@ extern "C" {
             struct ggml_tensor  * blocks,
             float                 eps,
             float                 scale);
+
+    // Loop controller projections for Inkling 2.
+    // loop_down: separate RMS-normalised x and m projections, with w [2*n, r].
+    GGML_API struct ggml_tensor * ggml_loop_down(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * m,
+            struct ggml_tensor  * w,
+            float                 eps);
+
+    // loop_gate: output[i,t] = (1 - tanh(forget[:,i] . h[:,t]))*cur[i,t]
+    //                         + tanh(gain[:,i] . h[:,t])*msg[i,t].
+    GGML_API struct ggml_tensor * ggml_loop_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(

@@ -223,17 +223,47 @@ ggml_tensor * llama_model_inkling2::graph::convolve(ggml_tensor * cur, ggml_tens
 }
 
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
-    // Normalize cur and message as separate rows of one 3D tensor. RMS norm
-    // operates along ne[0], so this is equivalent to two independent norms.
+    const auto has_lora = [this](ggml_tensor * w) {
+        if (loras == nullptr) {
+            return false;
+        }
+        for (const auto & lora : *loras) {
+            if (lora.first->get_weight(w) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool old_down = std::getenv("INK_OLD_DOWN") != nullptr;
+    const bool old_ctl = std::getenv("INK_OLD_CTL") != nullptr;
+    ggml_tensor * down = loop.ctrl_down[ctrl];
+    ggml_tensor * gain = loop.ctrl_gain[ctrl];
+    ggml_tensor * forget = loop.ctrl_forget[ctrl];
+    const bool inputs_ok = ggml_n_dims(cur) <= 2 && ggml_n_dims(message) <= 2 &&
+            cur->ne[1] == n_tokens && message->ne[1] == n_tokens &&
+            cur->nb[0] == sizeof(float) && message->nb[0] == sizeof(float);
+
+    if (!old_ctl && !old_down && inputs_ok && down->type == GGML_TYPE_F32 &&
+            gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32 &&
+            down->ne[1] <= 256 && !has_lora(down) && !has_lora(gain) && !has_lora(forget)) {
+        auto * h = ggml_loop_down(ctx0, cur, message, down, 1e-6f);
+        return ggml_loop_gate(ctx0, h, gain, forget, cur, message);
+    }
+
     auto * gate = ggml_concat(ctx0,
             ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens),
             ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
-    auto * gain = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl], gate));
-    auto * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
-    // (1 - forget)*cur + gain*message
-    return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+    gate = build_lora_mm(down, gate);
+
+    if (!old_ctl && gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32 &&
+            gate->ne[0] <= 256 && inputs_ok && !has_lora(gain) && !has_lora(forget) && ggml_is_contiguous(gate)) {
+        return ggml_loop_gate(ctx0, gate, gain, forget, cur, message);
+    }
+
+    auto * gain_out = ggml_tanh(ctx0, build_lora_mm(gain, gate));
+    auto * forget_out = ggml_tanh(ctx0, build_lora_mm(forget, gate));
+    return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget_out, cur)), ggml_mul(ctx0, gain_out, message));
 }
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {

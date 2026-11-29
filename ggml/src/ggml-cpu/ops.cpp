@@ -3960,6 +3960,64 @@ void ggml_compute_forward_depth_mix(
 }
 
 
+// ggml_compute_forward_loop_down
+void ggml_compute_forward_loop_down(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * m = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const float eps = ggml_get_op_params_f32(dst, 0);
+    const int64_t n = x->ne[0];
+    const int64_t r = w->ne[1];
+    const int64_t n_tok = x->ne[1];
+
+    for (int64_t idx = params->ith; idx < r*n_tok; idx += params->nth) {
+        const int64_t j = idx % r;
+        const int64_t t = idx / r;
+        const float * xr = (const float *) ((const char *) x->data + t*x->nb[1]);
+        const float * mr = (const float *) ((const char *) m->data + t*m->nb[1]);
+        const float * wr = (const float *) ((const char *) w->data + j*w->nb[1]);
+        ggml_float dx = 0.0, dm = 0.0, sx = 0.0, sm = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            dx += (ggml_float) xr[i]*wr[i];
+            dm += (ggml_float) mr[i]*wr[n + i];
+            sx += (ggml_float) xr[i]*xr[i];
+            sm += (ggml_float) mr[i]*mr[i];
+        }
+        const float ix = 1.0f/sqrtf((float) (sx/n) + eps);
+        const float im = 1.0f/sqrtf((float) (sm/n) + eps);
+        ((float *) ((char *) dst->data + t*dst->nb[1]))[j] = (float) dx*ix + (float) dm*im;
+    }
+}
+
+// ggml_compute_forward_loop_gate
+void ggml_compute_forward_loop_gate(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * h = dst->src[0];
+    const ggml_tensor * gain = dst->src[1];
+    const ggml_tensor * forget = dst->src[2];
+    const ggml_tensor * cur = dst->src[3];
+    const ggml_tensor * msg = dst->src[4];
+    const int64_t r = h->ne[0];
+    const int64_t n_tok = h->ne[1];
+    const int64_t n = gain->ne[1];
+
+    for (int64_t idx = params->ith; idx < n*n_tok; idx += params->nth) {
+        const int64_t i = idx % n;
+        const int64_t t = idx / n;
+        const float * hv = (const float *) ((const char *) h->data + t*h->nb[1]);
+        const float * wg = (const float *) ((const char *) gain->data + i*gain->nb[1]);
+        const float * wf = (const float *) ((const char *) forget->data + i*forget->nb[1]);
+        float g = 0.0f;
+        float f = 0.0f;
+        for (int64_t j = 0; j < r; ++j) {
+            g += wg[j]*hv[j];
+            f += wf[j]*hv[j];
+        }
+        const float c = *(const float *) ((const char *) cur->data + i*cur->nb[0] + t*cur->nb[1]);
+        const float m = *(const float *) ((const char *) msg->data + i*msg->nb[0] + t*msg->nb[1]);
+        *(float *) ((char *) dst->data + i*dst->nb[0] + t*dst->nb[1]) = (1.0f - tanhf(f))*c + tanhf(g)*m;
+    }
+}
+
 // ggml_compute_forward_rel_mask
 void ggml_compute_forward_rel_mask(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * table = dst->src[0];

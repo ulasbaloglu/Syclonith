@@ -100,6 +100,8 @@ void ggml_compute_forward_glu(const struct ggml_compute_params * params, struct 
 void ggml_compute_forward_rel_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_clip_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_loop_down(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_loop_gate(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_get_rel_pos(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add_rel_pos(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rwkv_wkv6(const struct ggml_compute_params * params, struct ggml_tensor * dst);

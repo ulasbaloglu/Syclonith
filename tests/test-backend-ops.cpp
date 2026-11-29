@@ -10834,6 +10834,70 @@ struct test_depth_mix : public test_case {
     }
 };
 
+// GGML_OP_LOOP_DOWN (Inkling 2)
+struct test_loop_down : public test_case {
+    const int64_t n;
+    const int64_t rank;
+    const int64_t n_tokens;
+
+    std::string vars() override { return VARS_TO_STR3(n, rank, n_tokens); }
+    test_loop_down(int64_t n = 2304, int64_t rank = 64, int64_t n_tokens = 1) : n(n), rank(rank), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, rank);
+        ggml_set_name(x, "x");
+        ggml_set_name(m, "m");
+        ggml_set_name(w, "w");
+        ggml_tensor * out = ggml_loop_down(ctx, x, m, w, 1e-6f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor != nullptr; tensor = ggml_get_next_tensor(ctx, tensor)) {
+            init_tensor_uniform(tensor, -1.0f, 1.0f);
+        }
+    }
+
+    double max_nmse_err() override { return 2e-5; }
+};
+
+// GGML_OP_LOOP_GATE (Inkling 2)
+struct test_loop_gate : public test_case {
+    const int64_t rank;
+    const int64_t n;
+    const int64_t n_tokens;
+
+    std::string vars() override { return VARS_TO_STR3(rank, n, n_tokens); }
+    test_loop_gate(int64_t rank = 64, int64_t n = 2304, int64_t n_tokens = 1) : rank(rank), n(n), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_tokens);
+        ggml_tensor * gain = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n);
+        ggml_tensor * forget = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_tensor * msg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_set_name(h, "h");
+        ggml_set_name(gain, "gain");
+        ggml_set_name(forget, "forget");
+        ggml_set_name(cur, "cur");
+        ggml_set_name(msg, "msg");
+        ggml_tensor * out = ggml_loop_gate(ctx, h, gain, forget, cur, msg);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor != nullptr; tensor = ggml_get_next_tensor(ctx, tensor)) {
+            init_tensor_uniform(tensor, -1.0f, 1.0f);
+        }
+    }
+
+    double max_nmse_err() override { return 2e-5; }
+};
+
 struct test_generic_op : public test_case {
     const ggml_op op;
     const ggml_type type;
@@ -14213,6 +14277,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(4096, 2, 2, 3)); // generic SYCL path for rows > 3072
     test_cases.emplace_back(new test_depth_mix(128, 3, 4, 1));
 
+    // Inkling 2 loop controller fused projections.
+    test_cases.emplace_back(new test_loop_down(2304, 64, 1));
+    test_cases.emplace_back(new test_loop_down(2304, 64, 8));
+    test_cases.emplace_back(new test_loop_down(100, 3, 2));
+    test_cases.emplace_back(new test_loop_gate(64, 2304, 1));
+    test_cases.emplace_back(new test_loop_gate(64, 2304, 8));
+    test_cases.emplace_back(new test_loop_gate(256, 300, 3));
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -14809,6 +14881,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // Inkling 2 fused depth mixing: production embedding and query shapes.
     test_cases.emplace_back(new test_depth_mix(2304, 3, 256, 5));
+    test_cases.emplace_back(new test_loop_down(2304, 64, 256));
+    test_cases.emplace_back(new test_loop_gate(64, 2304, 256));
 
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
     // production shape (strided qkv views) -- perf-mode only, the eval list has its own
