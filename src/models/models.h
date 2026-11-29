@@ -2243,6 +2243,12 @@ struct llama_model_inkling2 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // The full-attention path creates a per-head mask; account for the largest
+    // full-attention head count when sizing query chunks.
+    static constexpr uint32_t GRAPH_NODES_PER_CHUNK = 24;
+    uint32_t graph_nodes_per_chunk() const override { return GRAPH_NODES_PER_CHUNK; }
+    uint32_t graph_chunk_n_head_mask() const override;
+
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 

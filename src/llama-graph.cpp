@@ -1646,6 +1646,50 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 // llm_graph_context
 //
 
+static constexpr uint64_t LLM_GRAPH_CHUNK_BYTES = UINT64_C(1) << 30;
+static constexpr uint32_t LLM_GRAPH_CHUNK_UBATCH_MAX = 16384;
+
+uint32_t llm_graph_n_chunk(const llama_cparams & cparams, uint32_t n_head_mask) {
+    // Split-cache streams do not share one query-token axis in the mask.
+    if (!cparams.kv_unified && cparams.n_seq_max > 1) {
+        return 0;
+    }
+    // ggml_set_2d_inplace stores the chunk at a byte offset encoded in int32 op_params.
+    if (cparams.n_ubatch > LLM_GRAPH_CHUNK_UBATCH_MAX) {
+        LLAMA_LOG_WARN("%s: n_ubatch = %u exceeds %u; disabling query chunks\n",
+                __func__, cparams.n_ubatch, LLM_GRAPH_CHUNK_UBATCH_MAX);
+        return 0;
+    }
+
+    n_head_mask = std::max<uint32_t>(1, n_head_mask);
+    const uint64_t n_chunk = LLM_GRAPH_CHUNK_BYTES / sizeof(float) /
+            std::max<uint32_t>(1, cparams.n_ctx) / n_head_mask;
+
+    // If one full ubatch is already within the per-tensor budget, do not split it.
+    if (n_head_mask == 1 || n_chunk >= cparams.n_ubatch) {
+        return std::max<uint64_t>(1, n_chunk);
+    }
+
+    // At short context, avoid creating a very large number of tiny graphs/nodes.
+    const uint64_t n_chunk_target = std::max<uint64_t>(32, (cparams.n_ubatch + 15) / 16);
+    const uint64_t n_chunk_min = (cparams.n_ubatch + 63) / 64;
+    return static_cast<uint32_t>(std::max<uint64_t>({1, std::min(n_chunk, n_chunk_target), n_chunk_min}));
+}
+
+// A zero chunk size means one chunk containing the whole ubatch.
+static std::vector<llm_graph_chunk> llm_graph_get_chunks(int64_t n_tokens, int64_t n_chunk) {
+    GGML_ASSERT(n_tokens > 0);
+    if (n_chunk <= 0) {
+        n_chunk = n_tokens;
+    }
+
+    std::vector<llm_graph_chunk> result;
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += n_chunk) {
+        result.push_back({t0, std::min<int64_t>(n_chunk, n_tokens - t0)});
+    }
+    return result;
+}
+
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     arch             (params.arch),
     hparams          (params.hparams),
@@ -1673,6 +1717,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     norm_eps         (hparams.f_norm_eps),
     norm_rms_eps     (hparams.f_norm_rms_eps),
     n_tokens         (ubatch.n_tokens),
+    chunks           (llm_graph_get_chunks(ubatch.n_tokens, cparams.n_chunk)),
     n_outputs        (params.n_outputs),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
@@ -1696,6 +1741,50 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
     }
+}
+
+ggml_tensor * llm_graph_context::build_chunked(
+        const std::function<ggml_tensor * (size_t, const llm_graph_chunk &)> & fn) const {
+    GGML_ASSERT(!chunks.empty());
+
+    ggml_tensor * result = fn(0, chunks[0]);
+    GGML_ASSERT(result != nullptr && result->ne[1] == chunks[0].n && result->ne[2] == 1 && result->ne[3] == 1);
+    if (chunks.size() == 1) {
+        return result;
+    }
+
+    const size_t nb1 = result->nb[1];
+    result = ggml_pad(ctx0, result, 0, static_cast<int>(n_tokens - chunks[0].n), 0, 0);
+    ggml_build_forward_expand(gf, result);
+
+    for (size_t ic = 1; ic < chunks.size(); ++ic) {
+        ggml_tensor * rows = fn(ic, chunks[ic]);
+        GGML_ASSERT(rows != nullptr && rows->ne[0] == result->ne[0] &&
+                rows->ne[1] == chunks[ic].n && rows->ne[2] == 1 && rows->ne[3] == 1);
+
+        // The in-place chain orders chunks so that the previous chunk's temporaries
+        // can be reused before the next chunk is evaluated.
+        result = ggml_set_2d_inplace(ctx0, result, rows, nb1, chunks[ic].t0 * nb1);
+        ggml_build_forward_expand(gf, result);
+    }
+    return result;
+}
+
+ggml_tensor * llm_graph_context::build_chunk_view(
+        ggml_tensor * tensor, int dim, const llm_graph_chunk & chunk) const {
+    if (tensor == nullptr || chunk.n == n_tokens) {
+        return tensor;
+    }
+
+    GGML_ASSERT(dim == 1 || dim == 2);
+    GGML_ASSERT(tensor->ne[dim] == n_tokens && tensor->ne[3] == 1 && (dim == 2 || tensor->ne[2] == 1));
+    GGML_ASSERT(tensor->nb[0] == ggml_type_size(tensor->type));
+
+    if (dim == 1) {
+        return ggml_view_2d(ctx0, tensor, tensor->ne[0], chunk.n, tensor->nb[1], chunk.t0 * tensor->nb[1]);
+    }
+    return ggml_view_3d(ctx0, tensor, tensor->ne[0], tensor->ne[1], chunk.n,
+            tensor->nb[1], tensor->nb[2], chunk.t0 * tensor->nb[2]);
 }
 
 
@@ -3541,7 +3630,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * kq_mask_override,
         ggml_tensor * bias_table,
         ggml_tensor * bias_indices,
-        ggml_backend_dev_t indexed_bias_dev) const {
+        ggml_backend_dev_t indexed_bias_dev,
+        const llm_graph_attn_fn & build_attn_fn) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
@@ -3602,8 +3692,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
-            bias_table, bias_indices, indexed_bias_dev);
+    ggml_tensor * cur = build_attn_fn ? build_attn_fn(q, k, v) :
+            build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+                    bias_table, bias_indices, indexed_bias_dev);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4128,6 +4219,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa_r
     inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+
+    // These are graph views, not duplicate host inputs. Each chunk still indexes
+    // the same full-ubatch K/V cache and its corresponding mask/relative positions.
+    auto * attn_inp = inp->get_attn();
+    for (const auto & chunk : chunks) {
+        attn_inp->chunks_kq_mask.push_back(build_chunk_view(attn_inp->get_kq_mask(), 1, chunk));
+        attn_inp->chunks_rel_pos.push_back(build_chunk_view(inp->self_rel_pos, 1, chunk));
+    }
 
     return inp;
 }
