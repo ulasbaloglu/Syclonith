@@ -270,7 +270,7 @@ static void launch_gated_delta_net_sg16_prefill(
                     const float gate_now = ng;
                     const float beta_now = nb;
 
-                    sycl::group_barrier(it.get_group());
+                    it.barrier(sycl::access::fence_space::local_space);
                     // Global loads for the next token are issued before this token's recurrence.
                     if (t + 1 < n_tokens) fetch(t + 1);
 
