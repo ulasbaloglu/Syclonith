@@ -1224,7 +1224,7 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     const int ib32 = (int) ((flat & 255) >> 5);
                     decode8<T, REORDERED, Q5>(w, blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group(), sycl::access::fence_space::local_space);
                 for (int kk = 0; kk < KS; kk += 16) {
                     mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                     mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
@@ -1237,7 +1237,7 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     for (int i = 0; i < C::MT; ++i)
                         for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group(), sycl::access::fence_space::local_space);
             }
             for (int i = 0; i < C::MT; ++i) {
                 const int r = sgm * C::MT * 8 + i * 8;
