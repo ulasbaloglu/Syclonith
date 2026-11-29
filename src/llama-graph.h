@@ -549,10 +549,6 @@ public:
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
 
-    // Views of the full-attention mask and relative-position input for each query chunk.
-    std::vector<ggml_tensor *> chunks_kq_mask;
-    std::vector<ggml_tensor *> chunks_rel_pos;
-
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
 
@@ -1028,18 +1024,6 @@ struct llm_graph_qkv {
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
 
-// The token range [t0, t0 + n) of one ubatch.
-struct llm_graph_chunk {
-    int64_t t0;
-    int64_t n;
-};
-
-using llm_graph_attn_fn = std::function<ggml_tensor * (ggml_tensor * q, ggml_tensor * k, ggml_tensor * v)>;
-
-// Compute the default query chunk size for an opted-in model. n_head_mask is
-// the number of per-query heads in a query-dependent attention mask.
-uint32_t llm_graph_n_chunk(const llama_cparams & cparams, uint32_t n_head_mask);
-
 // rows of a quantized embedding table in host memory gathered without dequantizing (ggml_get_rows_raw), then
 // dequantized where they are read
 bool llama_embd_raw_rows(const ggml_tensor * table);
@@ -1075,7 +1059,6 @@ struct llm_graph_context {
     const float norm_rms_eps;
 
     const int64_t n_tokens;
-    const std::vector<llm_graph_chunk> chunks;
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
 
@@ -1111,13 +1094,6 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
-
-    // Build independent rows for each query chunk and join them into [ne0, n_tokens].
-    // K/V are intentionally outside this helper and remain shared by all chunks.
-    ggml_tensor * build_chunked(const std::function<ggml_tensor * (size_t, const llm_graph_chunk &)> & fn) const;
-
-    // View the tokens of one chunk in dimension 1 or 2; returns t for a full-size chunk.
-    ggml_tensor * build_chunk_view(ggml_tensor * t, int dim, const llm_graph_chunk & chunk) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
@@ -1371,8 +1347,7 @@ struct llm_graph_context {
             ggml_tensor * kq_mask = nullptr,
             ggml_tensor * bias_table = nullptr,
             ggml_tensor * bias_indices = nullptr,
-            ggml_backend_dev_t indexed_bias_dev = nullptr,
-            const llm_graph_attn_fn & build_attn_fn = nullptr) const;
+            ggml_backend_dev_t indexed_bias_dev = nullptr) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 

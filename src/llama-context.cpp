@@ -441,22 +441,11 @@ llama_context::llama_context(
         }
     }
 
-    cparams.n_chunk = model.graph_nodes_per_chunk() > 0 ?
-            llm_graph_n_chunk(cparams, model.graph_chunk_n_head_mask()) : 0;
-
-    // Test/benchmark override: force a specific query chunk size, or 0 to disable chunks.
-    const char * LLAMA_GRAPH_CHUNK = getenv("LLAMA_GRAPH_CHUNK");
-    if (LLAMA_GRAPH_CHUNK && model.graph_nodes_per_chunk() > 0) {
-        cparams.n_chunk = std::max(0, atoi(LLAMA_GRAPH_CHUNK));
-        LLAMA_LOG_INFO("%s: LLAMA_GRAPH_CHUNK set, query chunks of %u tokens\n", __func__, cparams.n_chunk);
-    }
-
     LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
     LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
-    LLAMA_LOG_INFO("%s: n_chunk               = %u\n",   __func__, cparams.n_chunk);
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
@@ -3686,12 +3675,6 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         for (const auto & lora : model.loras) {
             res += lora->get_n_nodes();
         }
-    }
-
-    // Each full-attention query chunk adds its own attention/intermediate nodes.
-    if (cparams.n_chunk > 0 && cparams.n_chunk < n_tokens && model.graph_nodes_per_chunk() > 0) {
-        const uint32_t n_chunks = (n_tokens + cparams.n_chunk - 1) / cparams.n_chunk;
-        res += model.layers.size() * n_chunks * model.graph_nodes_per_chunk();
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

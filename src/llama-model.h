@@ -829,11 +829,6 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
-    // Models that build large query-dependent attention intermediates may opt into
-    // sub-ubatch query chunks. The K/V cache is still populated for the whole ubatch.
-    virtual uint32_t graph_nodes_per_chunk() const { return 0; }
-    virtual uint32_t graph_chunk_n_head_mask() const { return 1; }
-
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 

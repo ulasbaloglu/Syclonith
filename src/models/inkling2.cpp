@@ -60,16 +60,6 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-uint32_t llama_model_inkling2::graph_chunk_n_head_mask() const {
-    uint32_t n_head_mask = 1;
-    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-        if (!hparams.is_swa(il)) {
-            n_head_mask = std::max(n_head_mask, hparams.n_head(il));
-        }
-    }
-    return n_head_mask;
-}
-
 void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
@@ -354,15 +344,26 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
     auto * rel_sink = sinks;
 
-    // Project relative features onto the compact bias table [n_rows, n_head, n_tokens].
-    // For full attention, gather/materialize only one query chunk at a time; each
-    // chunk still attends to the complete K/V cache populated by build_attn().
+    // Project relative features onto the compact bias table. REL_MASK backends
+    // gather by query-to-cell distance, add the base mask and subtract the sink
+    // directly into the final F16 per-head mask. Backends without REL_MASK retain
+    // the indexed-bias path and its dense-mask fallback in build_attn_mha().
     auto * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, l.attn_rel_bias, 0, 1, 0, 0), r);
 
+    ggml_tensor * rel_mask = nullptr;
     const auto rel_mask_dev = model.dev_layer(il);
-    const bool can_try_rel_mask = cparams.flash_attn && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+    if (cparams.flash_attn && mask->ne[2] == 1 && mask->ne[3] == 1 &&
             rel_mask_dev != nullptr &&
-            (cparams.offload_kqv || ggml_backend_dev_type(rel_mask_dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+            (cparams.offload_kqv || ggml_backend_dev_type(rel_mask_dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        // table is [n_rows, n_head, n_tokens]; REL_MASK accepts the permuted
+        // [n_head, n_rows, n_tokens] view and handles its non-contiguous head stride.
+        auto * table_heads = ggml_permute(ctx0, table, 1, 0, 2, 3);
+        auto * candidate = ggml_rel_mask_sink(ctx0, table_heads, distances[swa], mask, rel_sink, 0, (int) nh);
+        if (ggml_backend_dev_supports_op(rel_mask_dev, candidate)) {
+            rel_mask = ggml_reshape_4d(ctx0, candidate, candidate->ne[0], candidate->ne[1], candidate->ne[2], 1);
+            cb(rel_mask, "kq_mask_rel_mask", il);
+        }
+    }
 
     // The sink is represented in the REL_MASK result (or in the fallback bias);
     // retain the zero-valued sink slot required by the attention softmax.
@@ -372,68 +373,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     sinks = zero_sink;
 
-    if (swa) {
-        // Sliding-window masks are bounded by the SWA extent and do not need query chunking.
-        ggml_tensor * rel_mask = nullptr;
-        if (can_try_rel_mask) {
-            auto * table_heads = ggml_permute(ctx0, table, 1, 0, 2, 3);
-            auto * candidate = ggml_rel_mask_sink(ctx0, table_heads, distances[swa], mask, rel_sink, 0, (int) nh);
-            if (ggml_backend_dev_supports_op(rel_mask_dev, candidate)) {
-                rel_mask = ggml_reshape_4d(ctx0, candidate, candidate->ne[0], candidate->ne[1], candidate->ne[2], 1);
-                cb(rel_mask, "kq_mask_rel_mask", il);
-            }
-        }
-
-        if (rel_mask) {
-            cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
-                    1.0f/sqrtf(hd), il, rel_mask);
-        } else {
-            auto * fallback_table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, rel_sink, 1, nh, n_tokens));
-            if (!cparams.flash_attn) {
-                fallback_table = ggml_scale(ctx0, fallback_table, sqrtf(hd));
-            }
-            cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
-                    1.0f/sqrtf(hd), il, mask, fallback_table, distances[swa], rel_mask_dev);
-        }
-    } else {
-        const llm_graph_attn_fn build_attn_chunks = [&](ggml_tensor * q_all, ggml_tensor * k_all, ggml_tensor * v_all) {
-            return build_chunked([&](size_t ic, const llm_graph_chunk & chunk) {
-                GGML_ASSERT(ic < attn->chunks_kq_mask.size() && ic < attn->chunks_rel_pos.size());
-                ggml_tensor * q_chunk = build_chunk_view(q_all, 2, chunk);
-                ggml_tensor * mask_chunk = attn->chunks_kq_mask[ic];
-                ggml_tensor * rel_pos_chunk = attn->chunks_rel_pos[ic];
-                ggml_tensor * rel_sink_chunk = build_chunk_view(rel_sink, 1, chunk);
-
-                if (can_try_rel_mask) {
-                    ggml_tensor * table_chunk = build_chunk_view(table, 2, chunk);
-                    ggml_tensor * table_heads = ggml_permute(ctx0, table_chunk, 1, 0, 2, 3);
-                    ggml_tensor * candidate = ggml_rel_mask_sink(ctx0, table_heads,
-                            rel_pos_chunk, mask_chunk, rel_sink_chunk, 0, (int) nh);
-                    if (ggml_backend_dev_supports_op(rel_mask_dev, candidate)) {
-                        ggml_tensor * rel_mask = ggml_reshape_4d(ctx0, candidate,
-                                candidate->ne[0], candidate->ne[1], candidate->ne[2], 1);
-                        cb(rel_mask, "kq_mask_rel_mask_chunk", il);
-                        return build_attn_mha(q_chunk, k_all, v_all, nullptr, rel_mask, sinks, nullptr,
-                                0, 1.0f/sqrtf(hd), il);
-                    }
-                }
-
-                // Dense/indexed fallback: gather only this query chunk and fold its sink into the bias.
-                ggml_tensor * table_chunk = build_chunk_view(table, 2, chunk);
-                table_chunk = ggml_sub(ctx0, table_chunk,
-                        ggml_reshape_3d(ctx0, rel_sink_chunk, 1, nh, chunk.n));
-                if (!cparams.flash_attn) {
-                    // The dense mask is added after QK scaling in the non-flash path.
-                    table_chunk = ggml_scale(ctx0, table_chunk, sqrtf(hd));
-                }
-                return build_attn_mha(q_chunk, k_all, v_all, nullptr, mask_chunk, sinks, nullptr,
-                        0, 1.0f/sqrtf(hd), il,
-                        table_chunk, rel_pos_chunk, rel_mask_dev);
-            });
-        };
-
+    if (rel_mask) {
         cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
-                1.0f/sqrtf(hd), il, nullptr, nullptr, nullptr, rel_mask_dev, build_attn_chunks);
+                1.0f/sqrtf(hd), il, rel_mask);
+    } else {
+        // Dense/indexed fallback: fold each query's sink into the bias.
+        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, rel_sink, 1, nh, n_tokens));
+        if (!cparams.flash_attn) {
+            // The dense mask is added after QK scaling in the non-flash path.
+            table = ggml_scale(ctx0, table, sqrtf(hd));
+        }
+        // Keep the historical non-Flash scaling; Flash Attention backends that do not
+        // implement indexed bias materialize this table through build_attn_mha().
+        cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
+                1.0f/sqrtf(hd), il, mask, table, distances[swa], model.dev_layer(il));
     }
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(l.wqkv_gate, inputs[0])));
     cur = convolve(build_lora_mm(l.wo, cur), l.attn_post_conv, nullptr, state, history, recr, 2*kv);
