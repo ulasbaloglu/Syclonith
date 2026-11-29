@@ -1223,9 +1223,22 @@ static inline void prefetch_weight_slice(const uint8_t * w, int blocks, int64_t 
 static bool weight_prefetch_enabled() {
     static const bool value = [] {
         const char * e = std::getenv("GGML_SYCL_MOE_XMXG_NODB_PREFETCH");
-        // Enabled by default; set to 0 to compare against the demand-load-only path.
-        const bool enabled = e == nullptr || std::atoi(e) != 0;
+        // Weight prefetch is experimental and disabled by default on Arrow Lake-H.
+        // Set to 1 to compare against demand-load-only execution.
+        const bool enabled = e != nullptr && std::atoi(e) != 0;
         GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MOE_XMXG_NODB_PREFETCH", enabled ? 1 : 0);
+        return enabled;
+    }();
+    return value;
+}
+
+static bool activation_prefetch_enabled() {
+    static const bool value = [] {
+        const char * e = std::getenv("GGML_SYCL_MOE_XMXG_PF_A");
+        // PF_A is an independent experiment: prefetch the next 32-K activation
+        // segment into L1 while the current segment's weights are decoded.
+        const bool enabled = e != nullptr && std::atoi(e) != 0;
+        GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MOE_XMXG_PF_A", enabled ? 1 : 0);
         return enabled;
     }();
     return value;
@@ -1237,7 +1250,7 @@ template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED>
 static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_base, size_t expert_stride,
                    const T * X, float * Y, int blocks, int ntiles, int N, int K,
                    const mmid_row_mapping * row_mapping, const float * route_weights,
-                   int n_ids, float * sum_dst, bool prefetch_weights) {
+                   int n_ids, float * sum_dst, bool prefetch_weights, bool prefetch_activations) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
@@ -1277,6 +1290,19 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                    }
+                }
+                // PF_A=1: request the next 32-K activation segment in L1 while
+                // the current K segment's weights are decoded. The current XMX
+                // configurations use KS=32 and 16-bit T, so each row segment is
+                // exactly one 64-byte cache line, matching the engine's 32x16b
+                // activation-prefetch intent without retaining another A tile.
+                if (prefetch_activations && k0 + KS < K) {
+                    static_assert(KS == 32 && sizeof(T) == 2,
+                                  "PF_A currently expects one 64-byte 32-K activation row");
+                    for (int r = lid; r < rows; r += WG) {
+                        const T * next_a = Xe + (size_t) r * K + k0 + KS;
+                        fg_prefetch_l1(reinterpret_cast<const uint8_t *>(next_a));
                     }
                 }
                 // NODB + PF_W=2, matching the Intel engine's Q4 prefill plan:
@@ -1380,22 +1406,22 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
                           size_t expert_stride, const T * X, float * Y, int blocks,
                           int ntiles, int N, int K, bool reordered,
                           const mmid_row_mapping * row_mapping, const float * route_weights,
-                          int n_ids, float * sum_dst, bool prefetch_weights) {
+                          int n_ids, float * sum_dst, bool prefetch_weights, bool prefetch_activations) {
     if (reordered) {
         if constexpr (std::is_same_v<C, small_config>) {
             launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         } else {
             launch<C, large_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         }
     } else {
         if constexpr (std::is_same_v<C, small_config>) {
             launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         } else {
             launch<C, large_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         }
     }
 }
@@ -1486,23 +1512,24 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
 
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
     const bool prefetch_weights = weight_prefetch_enabled();
+    const bool prefetch_activations = activation_prefetch_enabled();
     if (n_small_tiles != 0) {
         if (q5) launch_layout<small_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         else    launch_layout<small_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
     }
 
     if (n_large_tiles != 0) {
         const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
         if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
         else    launch_layout<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights);
+            row_mapping, route_weights, n_ids, sum_dst, prefetch_weights, prefetch_activations);
     }
     return true;
 }
