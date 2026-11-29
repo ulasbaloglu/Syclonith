@@ -5796,8 +5796,10 @@ static constexpr int MMID_GPU_SORT_BLOCK_TOKENS = 64;
 
 static bool ggml_sycl_mmid_gpu_sort_enabled() {
     static const bool enabled = [] {
+        // GPU sorting is the default for multi-token MoE workloads. Set the
+        // environment variable to 0 to force the legacy host-side sorter.
         const char * e = std::getenv("GGML_SYCL_MMID_GPU_SORT");
-        const bool value = e != nullptr && std::atoi(e) != 0;
+        const bool value = e == nullptr || std::atoi(e) != 0;
         GGML_LOG_INFO("%s: %d\n", "GGML_SYCL_MMID_GPU_SORT", value ? 1 : 0);
         return value;
     }();
@@ -5831,6 +5833,14 @@ static bool mmid_gpu_counting_sort_rows(
     const size_t lanes = std::min<size_t>((size_t) n_as,
         std::min<size_t>(128, q.get_device().get_info<sycl::info::device::max_work_group_size>()));
     if (lanes == 0) {
+        return false;
+    }
+    // The cooperative scatter keeps a small, fixed set of expert row cursors
+    // per lane. Check this before submitting histogram/scan work so an
+    // unsupported expert count can safely fall back without live pool buffers.
+    constexpr size_t max_experts_per_lane = 8;
+    const size_t experts_per_lane = ((size_t) n_as + lanes - 1) / lanes;
+    if (experts_per_lane > max_experts_per_lane) {
         return false;
     }
     const int64_t n_blocks = (n_tokens + block_tokens - 1) / block_tokens;
@@ -5941,34 +5951,63 @@ static bool mmid_gpu_counting_sort_rows(
             });
     });
 
-    // Stable scatter: blocks are visited in token order and each block scans
-    // (token, route-slot) in the same order as the former CPU counting sort.
+    // Workgroup-cooperative stable scatter, following the multi-workgroup
+    // engine design: one workgroup owns a token block, stages its route IDs
+    // once in local memory, and assigns one or more experts to each lane.
+    // Each lane keeps its expert row cursors in private registers and walks
+    // the staged (token, slot) pairs in ascending order. This avoids the old
+    // one-work-item-per-(block, expert) design, which re-read the same route
+    // IDs from global memory for every expert.
     mmid_row_mapping * mapping = row_mapping;
     const sycl::event scatter_event = q.submit([&](sycl::handler & cgh) {
         cgh.depends_on(scan_event);
-        cgh.parallel_for(sycl::range<1>((size_t) total_hist_items), [=](sycl::id<1> tid) {
-            if (offsets[n_as] < 0) {
-                return;
-            }
-            const int64_t item = (int64_t) tid[0];
-            const int64_t block = item / n_as;
-            const int64_t expert = item - block * n_as;
-            const int64_t token_begin = block * block_tokens;
-            const int64_t token_end = token_begin + block_tokens < n_tokens
-                ? token_begin + block_tokens : n_tokens;
-            int32_t row = counts[item];
-            for (int64_t token = token_begin; token < token_end; ++token) {
-                const char * id_row = ids_data + (size_t) token * ids_nb1;
-                for (int64_t slot = 0; slot < n_ids; ++slot) {
-                    const int32_t id = *reinterpret_cast<const int32_t *>(id_row + (size_t) slot * ids_nb0);
-                    if (id == expert) {
-                        mapping[row].i1 = (int32_t) slot;
-                        mapping[row].i2 = (int32_t) token;
-                        ++row;
+        sycl::local_accessor<int32_t, 1> staged_ids(sycl::range<1>(staged_items), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_blocks * lanes), sycl::range<1>(lanes)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t block = (int64_t) item.get_group(0);
+                const size_t lane = item.get_local_id(0);
+                const int64_t token_begin = block * block_tokens;
+                const int64_t token_end = token_begin + block_tokens < n_tokens
+                    ? token_begin + block_tokens : n_tokens;
+                const size_t block_pairs = (size_t) (token_end - token_begin) * (size_t) n_ids;
+
+                // Cooperative, coalesced staging. Every lane subsequently
+                // reads this local copy, rather than reloading global IDs.
+                for (size_t i = lane; i < block_pairs; i += lanes) {
+                    const int64_t token = token_begin + (int64_t) (i / (size_t) n_ids);
+                    const int64_t slot = (int64_t) (i % (size_t) n_ids);
+                    staged_ids[i] = *reinterpret_cast<const int32_t *>(
+                        ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
+                }
+                sycl::group_barrier(item.get_group());
+
+                if (offsets[n_as] < 0) {
+                    return;
+                }
+
+                // A lane owns experts lane + j*lanes. Keep the corresponding
+                // row cursors privately, matching the engine's EPL counters.
+                int32_t row[max_experts_per_lane];
+                for (size_t j = 0; j < experts_per_lane; ++j) {
+                    const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                    row[j] = counts[block * n_as + expert];
+                }
+
+                // Walking the staged pairs in original order preserves the
+                // CPU sort's stable (token, route-slot) ordering per expert.
+                for (size_t i = 0; i < block_pairs; ++i) {
+                    const int32_t id = staged_ids[i];
+                    for (size_t j = 0; j < experts_per_lane; ++j) {
+                        const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
+                        if (expert < n_as && id == expert) {
+                            mapping[row[j]].i1 = (int32_t) (i % (size_t) n_ids);
+                            mapping[row[j]].i2 = (int32_t) (token_begin + (int64_t) (i / (size_t) n_ids));
+                            ++row[j];
+                        }
                     }
                 }
-            }
-        });
+            });
     });
 
     // Read back only the compact expert boundaries needed by the existing host
