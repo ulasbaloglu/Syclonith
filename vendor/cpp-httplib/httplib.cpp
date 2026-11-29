@@ -6651,15 +6651,16 @@ bool set_socket_opt(socket_t sock, int level, int optname, int optval) {
 }
 
 std::string get_bearer_token_auth(const Request &req) {
-  // The auth scheme is case-insensitive (RFC 9110 11.1), and a value shorter
-  // than the prefix carries no token.
+  // The auth scheme is case-insensitive (RFC 9110 11.1) and followed by 1*SP,
+  // and a value shorter than the prefix carries no token.
   constexpr const char bearer_prefix[] = "Bearer ";
   constexpr auto bearer_prefix_len = detail::str_len(bearer_prefix);
   auto value = req.get_header_value("Authorization");
   if (value.size() >= bearer_prefix_len &&
       detail::case_ignore::equal(value.substr(0, bearer_prefix_len),
                                  bearer_prefix)) {
-    return value.substr(bearer_prefix_len);
+    auto pos = value.find_first_not_of(' ', bearer_prefix_len);
+    if (pos != std::string::npos) { return value.substr(pos); }
   }
   return "";
 }

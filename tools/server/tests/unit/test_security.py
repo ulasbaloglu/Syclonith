@@ -60,6 +60,24 @@ def test_correct_api_key():
     assert "content" in res.body
 
 
+@pytest.mark.parametrize("authorization", [
+    TEST_API_KEY,
+    f"Bearer {TEST_API_KEY}",
+    f"bearer {TEST_API_KEY}",
+    f"BEARER  {TEST_API_KEY}",
+    f"bEaReR    {TEST_API_KEY}",
+])
+def test_correct_api_key_authorization_variants(authorization: str):
+    """Raw API keys remain valid; Bearer is case-insensitive and accepts 1*SP."""
+    global server
+    server.start()
+    res = server.make_request("GET", "/models", headers={
+        "Authorization": authorization,
+    })
+    assert res.status_code == 200
+    assert "error" not in res.body
+
+
 def test_correct_api_key_anthropic_header():
     global server
     server.start()
