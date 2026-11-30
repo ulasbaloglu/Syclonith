@@ -359,7 +359,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit
     const auto rel_mask_dev = model.dev_layer(il);
     static const bool use_indexed_rel_bias = [] {
         const char * env = std::getenv("INK_REL_MASK_FUSION");
-        return env != nullptr && std::atoi(env) != 0;
+        return env == nullptr || std::atoi(env) != 0;
     }();
 
     ggml_tensor * rel_mask = nullptr;
