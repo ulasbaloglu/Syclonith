@@ -351,15 +351,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit
     auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
     auto * rel_sink = sinks;
 
-    // Project relative features onto the compact bias table. REL_MASK backends
-    // gather by query-to-cell distance, add the base mask and subtract the sink
-    // directly into the final F16 per-head mask. Backends without REL_MASK retain
-    // the indexed-bias path and its dense-mask fallback in build_attn_mha().
+    // Project relative features onto the compact bias table. The opt-in
+    // indexed-bias path lets supported FlashAttention backends (currently the
+    // SYCL MKL path) gather the bias while consuming each KV chunk, avoiding
+    // the full [n_kv, n_tokens, n_head] F16 REL_MASK temporary.
     auto * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, l.attn_rel_bias, 0, 1, 0, 0), r);
+    const auto rel_mask_dev = model.dev_layer(il);
+    static const bool use_indexed_rel_bias = [] {
+        const char * env = std::getenv("INK_REL_MASK_FUSION");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
 
     ggml_tensor * rel_mask = nullptr;
-    const auto rel_mask_dev = model.dev_layer(il);
-    if (cparams.flash_attn && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+    if (!use_indexed_rel_bias && cparams.flash_attn && mask->ne[2] == 1 && mask->ne[3] == 1 &&
             rel_mask_dev != nullptr &&
             (cparams.offload_kqv || ggml_backend_dev_type(rel_mask_dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
         // table is [n_rows, n_head, n_tokens]; REL_MASK accepts the permuted
@@ -372,8 +376,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit
         }
     }
 
-    // The sink is represented in the REL_MASK result (or in the fallback bias);
-    // retain the zero-valued sink slot required by the attention softmax.
+    // The relative sink is folded into the compact bias table. A zero-valued
+    // sink slot is still passed to FlashAttention, preserving the extra
+    // denominator contribution used by the original REL_MASK path.
     auto *& zero_sink = zero_sinks[nh];
     if (zero_sink == nullptr) {
         zero_sink = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, nh), 0.0f);
@@ -384,16 +389,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit
         cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
                 1.0f/sqrtf(hd), il, rel_mask);
     } else {
-        // Dense/indexed fallback: fold each query's sink into the bias.
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, rel_sink, 1, nh, n_tokens));
         if (!cparams.flash_attn) {
             // The dense mask is added after QK scaling in the non-flash path.
             table = ggml_scale(ctx0, table, sqrtf(hd));
         }
-        // Keep the historical non-Flash scaling; Flash Attention backends that do not
-        // implement indexed bias materialize this table through build_attn_mha().
+        if (use_indexed_rel_bias) {
+            // The indexed FATTN ABI requires a dense [n_bins, n_head, n_tokens]
+            // table. This is compact (n_bins << n_kv) compared with REL_MASK.
+            table = ggml_cont(ctx0, table);
+            cb(table, "kq_rel_bias_table", il);
+        }
         cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
-                1.0f/sqrtf(hd), il, mask, table, distances[swa], model.dev_layer(il));
+                1.0f/sqrtf(hd), il, mask, table, distances[swa], rel_mask_dev);
     }
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(l.wqkv_gate, inputs[0])));
     cur = convolve(build_lora_mm(l.wo, cur), l.attn_post_conv, nullptr, state, history, recr, 2*kv);

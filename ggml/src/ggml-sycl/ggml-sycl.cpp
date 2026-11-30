@@ -8313,8 +8313,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                    op->src[0]->ne[0] <= 256 && op->ne[0] > 0 && op->ne[1] > 0 &&
                    ggml_sycl_loop_gate_device_supported(device, op->src[0]->ne[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            // Indexed bias is not yet implemented by the SYCL FATTN kernels.
-            return !ggml_flash_attn_ext_has_indexed_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
+            return ggml_sycl_flash_attn_ext_supported(device, op);
         default:
             return false;
     }

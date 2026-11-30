@@ -117,6 +117,18 @@ static void mkl_fa_init_softmax_state(
     });
 }
 
+// Optional compact relative-bias representation. The table is laid out as
+// [n_bins, n_q_heads, n_queries * n_batch], while indices are
+// [n_kv, n_queries * n_batch]. Both tensors are contiguous F32/I32 inputs.
+struct mkl_fa_indexed_bias {
+    const float * table = nullptr;
+    const int32_t * indices = nullptr;
+    int64_t n_bins = 0;
+    int64_t table_head_stride = 0;
+    int64_t table_query_stride = 0;
+    int64_t indices_query_stride = 0;
+};
+
 // Online softmax over one KV chunk for a tile of GQA query rows.
 // The tile spans absolute rows [q0, q0 + q_rows). Score buffers
 // (KQ_f32/S_f16) are indexed RELATIVE to the tile; the persistent state
@@ -139,9 +151,10 @@ static void mkl_fa_online_softmax_chunk(
     float * __restrict VKQ_accum,
     int q0, int q_rows, int n_queries, int DV,
     int chunk_size, int chunk_start,
-    int kvh_head,
+    int ib, int kvh_head,
     const sycl::half * mask_data, int64_t mask_head_stride,
     int64_t mask_row_stride, int mask_n_heads,
+    const mkl_fa_indexed_bias indexed_bias,
     float logit_softcap, int64_t wg_size,
     const sycl::event & dep_event) {
 
@@ -159,8 +172,10 @@ static void mkl_fa_online_softmax_chunk(
                 const int jc_abs    = q0 + row;
                 const int gqa_group = jc_abs / n_queries;
                 const int q_row     = jc_abs % n_queries;
-                // Score buffers are tile-local (relative index).
-                const float * __restrict KQ_row = KQ_f32
+                // Score buffers are tile-local (relative index). For the
+                // indexed-bias path, fold the additive mask/bias into KQ_f32
+                // during the max pass so the random table lookup is done once.
+                float * __restrict KQ_row = KQ_f32
                     + row * (int64_t)chunk_size;
                 sycl::half * __restrict S_row = S_f16
                     + row * (int64_t)chunk_size;
@@ -175,22 +190,36 @@ static void mkl_fa_online_softmax_chunk(
                     mask_h   = mask_data + (int64_t)m_head * mask_head_stride;
                     m_stride = mask_row_stride;
                 }
-                // Score at chunk offset i — original per-element math.
-                auto score = [&](int i) {
+                const int q_head = kvh_head + gqa_group;
+                const int64_t query_index = (int64_t)ib * n_queries + q_row;
+                // Pass 1: compute the row maximum. For indexed bias, fold
+                // the additive mask/bias into KQ_f32 in place so the random
+                // table lookup is not repeated in the sum pass. Keep the
+                // original two-pass score calculation unchanged otherwise.
+                float local_max = -1e30f;
+                for (int i = local_id; i < chunk_size; i += local_size) {
                     float s = KQ_row[i];
                     if (logit_softcap != 0.0f) {
                         s = logit_softcap * sycl::tanh(s);
                     }
-                    if (mask_h) {
-                        s += (float)mask_h[q_row * m_stride
-                            + (chunk_start + i)];
+                    if (indexed_bias.table) {
+                        const int64_t kv_index = (int64_t)chunk_start + i;
+                        int32_t bin = indexed_bias.indices[
+                            query_index * indexed_bias.indices_query_stride + kv_index];
+                        bin = bin < 0 ? 0 : bin;
+                        bin = bin >= indexed_bias.n_bins ? (int32_t)(indexed_bias.n_bins - 1) : bin;
+                        const float rel = indexed_bias.table[
+                            query_index * indexed_bias.table_query_stride +
+                            (int64_t)q_head * indexed_bias.table_head_stride + bin];
+                        const float base_mask = mask_h
+                            ? (float)mask_h[q_row * m_stride + kv_index] : 0.0f;
+                        // Match ggml_rel_mask_sink's F16 materialization:
+                        // half(base_mask + (relative_bias - relative_sink)).
+                        s += (float)sycl::half(base_mask + rel);
+                        KQ_row[i] = s;
+                    } else if (mask_h) {
+                        s += (float)mask_h[q_row * m_stride + chunk_start + i];
                     }
-                    return s;
-                };
-                // Pass 1: strided (coalesced) row-wise local maximum.
-                float local_max = -1e30f;
-                for (int i = local_id; i < chunk_size; i += local_size) {
-                    float s = score(i);
                     if (s > local_max) local_max = s;
                 }
                 const float final_local_max = sycl::reduce_over_group(
@@ -206,8 +235,16 @@ static void mkl_fa_online_softmax_chunk(
                 // Pass 2: softmax numerators, strided; S row written once.
                 float local_sum = 0.0f;
                 for (int i = local_id; i < chunk_size; i += local_size) {
-                    float s = score(i);
-                    float val = sycl::native::exp(s - new_max);
+                    float score = KQ_row[i];
+                    if (!indexed_bias.table) {
+                        if (logit_softcap != 0.0f) {
+                            score = logit_softcap * sycl::tanh(score);
+                        }
+                        if (mask_h) {
+                            score += (float)mask_h[q_row * m_stride + chunk_start + i];
+                        }
+                    }
+                    const float val = sycl::native::exp(score - new_max);
                     S_row[i] = sycl::half(val);
                     local_sum += val;
                 }
@@ -420,6 +457,10 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int64_t q_row_stride  = Q->nb[1] / sizeof(float);
     const int64_t q_head_stride = Q->nb[2] / sizeof(float);
 
+    // Filled after the optional source tensors are resolved below; declared
+    // here because the debug banner reports whether indexed bias is active.
+    mkl_fa_indexed_bias indexed_bias;
+
     // Alias the dequantized buffers only when K and V expose the same values.
     // MLA V is a narrower view of K and needs its own strided dequantization.
     const bool V_is_K_view = V->ne[0] == K->ne[0] && V->view_src
@@ -437,11 +478,12 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     if (do_print) {
         GGML_LOG_INFO("[MKL-FA] #%d D=%d DV=%d n_q=%d n_kv=%d "
                 "n_qh=%d n_kvh=%d gqa=%d batch=%d K=%s V=%s "
-                "chunk=%d mask_heads=%d sinks=%d buf=%.1fMB%s%s\n",
+                "chunk=%d mask_heads=%d sinks=%d indexed_bias=%d buf=%.1fMB%s%s\n",
                 mkl_call_count, DKQ, DV, n_queries, n_kv,
                 n_q_heads, n_kv_heads, gqa_ratio, n_batch,
                 ggml_type_name(K->type), ggml_type_name(V->type),
                 chunk_size, mask ? (int)mask->ne[2] : 0, sinks != nullptr,
+                ggml_flash_attn_ext_has_indexed_bias(dst),
                 (double)((int64_t)n_query_rows * chunk_size * sizeof(float))
                     / (1024.0 * 1024.0),
                 k_early_interleaved ? " K_ILV" : "",
@@ -486,10 +528,23 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
 
     MKL_ACCUM(dequant_time_us, t_deq);
 
-    // --- Resolve mask pointers ---
+    // --- Resolve mask and optional indexed-bias pointers ---
     int64_t mask_head_stride = 0;
     int64_t mask_row_stride  = 0;
     int     mask_n_heads     = 0;
+
+    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+        const ggml_tensor * table = dst->src[6];
+        const ggml_tensor * indices = dst->src[7];
+        GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(dst));
+        GGML_ASSERT(dst->src[5] == nullptr); // sparse row remapping is not handled by this path
+        indexed_bias.table = (const float *)table->data;
+        indexed_bias.indices = (const int32_t *)indices->data;
+        indexed_bias.n_bins = table->ne[0];
+        indexed_bias.table_head_stride = table->nb[1] / sizeof(float);
+        indexed_bias.table_query_stride = table->nb[2] / sizeof(float);
+        indexed_bias.indices_query_stride = indices->nb[1] / sizeof(int32_t);
+    }
 
     if (mask) {
         // Use actual fp16 device size (2 bytes), NOT sizeof(sycl::half)
@@ -614,10 +669,10 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                             KQ_max_ptr, KQ_sum_ptr, VKQ_accum_ptr,
                             q0, q_rows, n_queries, DV,
                             this_chunk, chunk_start,
-                            kvh_base_head,
+                            ib, kvh_base_head,
                             mask_batch, mask_head_stride,
                             mask_row_stride, mask_n_heads,
-                            logit_softcap, wg_size, kq_done);
+                            indexed_bias, logit_softcap, wg_size, kq_done);
                         MKL_ACCUM(softmax_time_us, t0);
                     }
 

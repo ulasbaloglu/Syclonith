@@ -119,6 +119,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const bool has_indexed_bias = ggml_flash_attn_ext_has_indexed_bias(dst);
+
+    if (has_indexed_bias &&
+            (!ggml_validate_flash_attn_ext_indexed_bias(dst) || dst->src[5] != nullptr)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -154,6 +160,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // Note: MKL GEMM calls are incompatible with SYCL graph capture replay.
     const bool standard_shape = Q->ne[0] >= 64 && Q->ne[0] <= 512 &&
         Q->ne[0] % 64 == 0 && Q->ne[0] == V->ne[0];
+    // The indexed relative-bias path is opt-in and uses the generic MKL GEMM
+    // pipeline, which also handles Inkling2's 96-wide head dimension.
+    const bool indexed_bias_shape = has_indexed_bias &&
+        Q->ne[0] >= 64 && Q->ne[0] <= 512 && Q->ne[0] % 16 == 0 &&
+        K->ne[0] == Q->ne[0] && V->ne[0] == Q->ne[0];
     // GLM-4.7 Flash's MLA shape is already expressible by the MKL pipeline:
     // KQ GEMM uses DKQ=576 while VKQ and output use DV=512. Keep this narrow
     // until other mismatched K/V shapes have independent correctness data.
@@ -176,7 +187,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
          ggml_is_contiguous(sinks));
 
     if (g_ggml_sycl_enable_mkl_fa == 1 && mkl_mask_shape_ok && mkl_sinks_shape_ok && gqa_ratio >= 2 &&
-        (standard_shape || glm_mla_shape) &&
+        (standard_shape || glm_mla_shape || indexed_bias_shape) &&
         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
         max_bias == 0.0f && logit_softcap == 0.0f &&
         (Q->ne[3] == K->ne[3] || K->ne[3] == 1)) {
@@ -197,6 +208,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         if (kv_strides_ok) {
             return BEST_FATTN_KERNEL_MKL;
         }
+    }
+    // Other SYCL FlashAttention kernels do not consume indexed bias. Do not
+    // silently drop it or route this node to a kernel that ignores src[6:7].
+    if (has_indexed_bias) {
+        return BEST_FATTN_KERNEL_NONE;
     }
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
