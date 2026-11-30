@@ -81,7 +81,7 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < start; ++il) {
-        cur = build_layer(il, il, cur, blocks);
+        cur = build_layer(il, il, il, cur, blocks);
     }
 
     // every pass starts from the prelude output
@@ -99,17 +99,23 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
+            // Logical visits are ordered by execution pass; repeated cache slots
+            // are appended after the physical layers and must not be used as ids.
+            const int visit = ip + (int) pass * (end - start);
             if (pass == 0) {
-                cur = build_layer(il, ip, cur, blocks);
+                cur = build_layer(il, ip, visit, cur, blocks);
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            cur = build_layer(il, ip, visit, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
         }
     }
 
     for (int il = end; il < m.n_phys; ++il) {
-        cur = build_layer(il, il, cur, blocks);
+        // The postlude executes after every core pass, although its cache slots
+        // retain their original physical-layer ids.
+        const int visit = il + (int) (m.n_passes - 1) * (end - start);
+        cur = build_layer(il, il, visit, cur, blocks);
     }
     build_output(cur, blocks);
 }

@@ -494,10 +494,34 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    // Candidate IDs are consumed by the target model, so the selector must
+    // never rank padded draft/output rows that are outside the target tokenizer.
+    // This matters when a draft GGUF stores padded vocabulary rows (e.g. 201024)
+    // while the target tokenizer has fewer real tokens (e.g. 200058).
+    const llama_model * target_model = &model;
+    if (g.cparams.ctx_other != nullptr) {
+        target_model = llama_get_model(g.cparams.ctx_other);
+    }
+    const int64_t target_vocab = (int64_t) target_model->vocab.n_tokens();
+    const int64_t selector_prev_vocab = model.dflash_selector_prev->ne[1];
+    const int64_t selector_next_vocab = model.dflash_selector_next->ne[1];
+
+    if (target_vocab <= 0 || selector_prev_vocab < target_vocab ||
+            selector_next_vocab < target_vocab || res->t_logits->ne[0] < target_vocab) {
+        throw std::runtime_error("DFlash2 selector vocabulary is smaller than the target tokenizer or output logits");
+    }
+
+    ggml_tensor * selector_logits = res->t_logits;
+    if (selector_logits->ne[0] != target_vocab) {
+        selector_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, selector_logits,
+                target_vocab, n_tokens, selector_logits->nb[1], 0));
+    }
+
+    ggml_tensor * candidates  = ggml_top_k(ctx0, selector_logits, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, selector_logits, 1, target_vocab, n_tokens);
+    ggml_tensor * unary_rows  = ggml_get_rows(ctx0, logits_rows, candidates);
+    ggml_set_name(unary_rows, "dflash_selector_unary_rows");
+    ggml_tensor * unary       = ggml_reshape_2d(ctx0, unary_rows, top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -518,12 +542,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
-        ggml_tensor * successor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks)),
-                rank, top_k, n_pos, n_blocks);
-        ggml_tensor * predecessor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
-                rank, n_pred, n_pos, n_blocks);
+        ggml_tensor * successor_rows = ggml_get_rows(ctx0, model.dflash_selector_next,
+                ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks));
+        ggml_set_name(successor_rows, "dflash_selector_next_rows");
+        ggml_tensor * successor = ggml_reshape_4d(ctx0, successor_rows, rank, top_k, n_pos, n_blocks);
+
+        ggml_tensor * predecessor_rows = ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids);
+        ggml_set_name(predecessor_rows, "dflash_selector_prev_rows");
+        ggml_tensor * predecessor = ggml_reshape_4d(ctx0, predecessor_rows, rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
         ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
@@ -691,6 +717,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
+    // This graph consumes token IDs directly. llm_graph_input_embd::set_input()
+    // only uploads ubatch->token when path_tok is enabled; leaving it false
+    // makes GET_ROWS read uninitialized token IDs during DFlash drafting.
+    inp->path_tok = true;
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
     res->t_inp_tokens = inp->tokens;
@@ -698,6 +728,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     ggml_tensor * inp_tokens = inp->tokens;
 
     ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    ggml_set_name(inpL, "dflash_token_embedding_rows");
     if (model.tok_norm) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -933,6 +964,8 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
+    // The DSpark/DSV4 token-decoder path has the same direct token input contract.
+    inp->path_tok = true;
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
 

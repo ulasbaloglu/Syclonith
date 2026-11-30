@@ -289,9 +289,16 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     return cur;
 }
 
-ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
-        ggml_tensor * messages, const loop_layer * loop) {
+ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit, ggml_tensor * cur,
+        std::vector<ggml_tensor *> & blocks, ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
+    GGML_ASSERT(visit >= 0 && visit < n_layer);
+
+    // DFlash target_layer_ids for Inkling2 refer to executed block visits, not
+    // just the physical weight layer or the cache slot used by a loop pass.
+    // Capture the state entering this visit (visit 0 is the normalized embedding).
+    res->t_layer_inp[visit] = cur;
+    cb(cur, "layer_inp", visit);
     auto message = [&](int ctrl) {
         return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
     };
@@ -344,15 +351,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
     auto * rel_sink = sinks;
 
-    // Project relative features onto the compact bias table. REL_MASK backends
-    // gather by query-to-cell distance, add the base mask and subtract the sink
-    // directly into the final F16 per-head mask. Backends without REL_MASK retain
-    // the indexed-bias path and its dense-mask fallback in build_attn_mha().
+    // Project relative features onto the compact bias table. The opt-in
+    // indexed-bias path lets supported FlashAttention backends (currently the
+    // SYCL MKL path) gather the bias while consuming each KV chunk, avoiding
+    // the full [n_kv, n_tokens, n_head] F16 REL_MASK temporary.
     auto * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, l.attn_rel_bias, 0, 1, 0, 0), r);
+    const auto rel_mask_dev = model.dev_layer(il);
+    static const bool use_indexed_rel_bias = [] {
+        const char * env = std::getenv("INK_REL_MASK_FUSION");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
 
     ggml_tensor * rel_mask = nullptr;
-    const auto rel_mask_dev = model.dev_layer(il);
-    if (cparams.flash_attn && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+    if (!use_indexed_rel_bias && cparams.flash_attn && mask->ne[2] == 1 && mask->ne[3] == 1 &&
             rel_mask_dev != nullptr &&
             (cparams.offload_kqv || ggml_backend_dev_type(rel_mask_dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
         // table is [n_rows, n_head, n_tokens]; REL_MASK accepts the permuted
@@ -365,8 +376,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
     }
 
-    // The sink is represented in the REL_MASK result (or in the fallback bias);
-    // retain the zero-valued sink slot required by the attention softmax.
+    // The relative sink is folded into the compact bias table. A zero-valued
+    // sink slot is still passed to FlashAttention, preserving the extra
+    // denominator contribution used by the original REL_MASK path.
     auto *& zero_sink = zero_sinks[nh];
     if (zero_sink == nullptr) {
         zero_sink = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, nh), 0.0f);
@@ -377,16 +389,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
                 1.0f/sqrtf(hd), il, rel_mask);
     } else {
-        // Dense/indexed fallback: fold each query's sink into the bias.
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, rel_sink, 1, nh, n_tokens));
         if (!cparams.flash_attn) {
             // The dense mask is added after QK scaling in the non-flash path.
             table = ggml_scale(ctx0, table, sqrtf(hd));
         }
-        // Keep the historical non-Flash scaling; Flash Attention backends that do not
-        // implement indexed bias materialize this table through build_attn_mha().
+        if (use_indexed_rel_bias) {
+            // The indexed FATTN ABI requires a dense [n_bins, n_head, n_tokens]
+            // table. This is compact (n_bins << n_kv) compared with REL_MASK.
+            table = ggml_cont(ctx0, table);
+            cb(table, "kq_rel_bias_table", il);
+        }
         cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, sinks, nullptr,
-                1.0f/sqrtf(hd), il, mask, table, distances[swa], model.dev_layer(il));
+                1.0f/sqrtf(hd), il, mask, table, distances[swa], rel_mask_dev);
     }
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(l.wqkv_gate, inputs[0])));
     cur = convolve(build_lora_mm(l.wo, cur), l.attn_post_conv, nullptr, state, history, recr, 2*kv);
@@ -414,6 +429,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    // Inkling2's final DFlash feature is the post-output-norm hidden state.
+    // Keep all token rows here; out_ids below may crop the ordinary model output.
+    GGML_ASSERT(n_layer >= 0 && n_layer <= LLAMA_MAX_LAYERS);
+    res->t_layer_inp[n_layer] = cur;
+    cb(cur, "layer_inp_final", n_layer);
+
     if (out_ids) {
         cur = ggml_get_rows(ctx0, cur, out_ids);
     }
@@ -434,7 +456,7 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < n_layer; ++il) {
-        cur = build_layer(il, il, cur, blocks);
+        cur = build_layer(il, il, il, cur, blocks);
     }
     build_output(cur, blocks);
 }

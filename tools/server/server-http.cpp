@@ -273,12 +273,13 @@ bool server_http_context::init_listener(const common_params & params) {
         if (req_api_key.empty()) {
             // retry with anthropic header
             req_api_key = req.get_header_value("X-Api-Key");
-        }
-
-        // remove the "Bearer " prefix if needed
-        static std::string prefix = "Bearer ";
-        if (req_api_key.substr(0, prefix.size()) == prefix) {
-            req_api_key = req_api_key.substr(prefix.size());
+        } else {
+            // Parse Bearer case-insensitively and tolerate the RFC 9110 1*SP
+            // separator. Keep raw API-key values and other auth schemes intact.
+            auto bearer_token = httplib::get_bearer_token_auth(req);
+            if (!bearer_token.empty()) {
+                req_api_key = std::move(bearer_token);
+            }
         }
 
         // validate the API key

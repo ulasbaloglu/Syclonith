@@ -5603,7 +5603,23 @@ static void ggml_compute_forward_get_rows_q(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+        if (i01 < 0 || i01 >= ne01) {
+            GGML_LOG_ERROR(
+                    "[GET_ROWS_OOB] dst='%s' src0='%s' src1='%s' "
+                    "src0_type=%s src0_shape=[%lld,%lld,%lld,%lld] "
+                    "src1_type=%s src1_shape=[%lld,%lld,%lld,%lld] "
+                    "index=%lld valid_range=[0,%lld) flat_row=%lld coords=[%lld,%lld,%lld] ith=%d/%d\n",
+                    dst->name, src0->name, src1->name,
+                    ggml_type_name(src0->type),
+                    (long long) src0->ne[0], (long long) src0->ne[1],
+                    (long long) src0->ne[2], (long long) src0->ne[3],
+                    ggml_type_name(src1->type),
+                    (long long) src1->ne[0], (long long) src1->ne[1],
+                    (long long) src1->ne[2], (long long) src1->ne[3],
+                    (long long) i01, (long long) ne01, (long long) i,
+                    (long long) i10, (long long) i11, (long long) i12, ith, nth);
+            GGML_ABORT("GET_ROWS index out of range");
+        }
 
         if (raw) {
             memcpy((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3,
@@ -5650,7 +5666,23 @@ static void ggml_compute_forward_get_rows_f16(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+        if (i01 < 0 || i01 >= ne01) {
+            GGML_LOG_ERROR(
+                    "[GET_ROWS_OOB] dst='%s' src0='%s' src1='%s' "
+                    "src0_type=%s src0_shape=[%lld,%lld,%lld,%lld] "
+                    "src1_type=%s src1_shape=[%lld,%lld,%lld,%lld] "
+                    "index=%lld valid_range=[0,%lld) flat_row=%lld coords=[%lld,%lld,%lld] ith=%d/%d\n",
+                    dst->name, src0->name, src1->name,
+                    ggml_type_name(src0->type),
+                    (long long) src0->ne[0], (long long) src0->ne[1],
+                    (long long) src0->ne[2], (long long) src0->ne[3],
+                    ggml_type_name(src1->type),
+                    (long long) src1->ne[0], (long long) src1->ne[1],
+                    (long long) src1->ne[2], (long long) src1->ne[3],
+                    (long long) i01, (long long) ne01, (long long) i,
+                    (long long) i10, (long long) i11, (long long) i12, ith, nth);
+            GGML_ABORT("GET_ROWS index out of range");
+        }
 
         ggml_cpu_fp16_to_fp32(
             (const ggml_fp16_t*) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
@@ -5691,7 +5723,23 @@ static void ggml_compute_forward_get_rows_bf16(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+        if (i01 < 0 || i01 >= ne01) {
+            GGML_LOG_ERROR(
+                    "[GET_ROWS_OOB] dst='%s' src0='%s' src1='%s' "
+                    "src0_type=%s src0_shape=[%lld,%lld,%lld,%lld] "
+                    "src1_type=%s src1_shape=[%lld,%lld,%lld,%lld] "
+                    "index=%lld valid_range=[0,%lld) flat_row=%lld coords=[%lld,%lld,%lld] ith=%d/%d\n",
+                    dst->name, src0->name, src1->name,
+                    ggml_type_name(src0->type),
+                    (long long) src0->ne[0], (long long) src0->ne[1],
+                    (long long) src0->ne[2], (long long) src0->ne[3],
+                    ggml_type_name(src1->type),
+                    (long long) src1->ne[0], (long long) src1->ne[1],
+                    (long long) src1->ne[2], (long long) src1->ne[3],
+                    (long long) i01, (long long) ne01, (long long) i,
+                    (long long) i10, (long long) i11, (long long) i12, ith, nth);
+            GGML_ABORT("GET_ROWS index out of range");
+        }
 
         ggml_cpu_bf16_to_fp32(
             (const ggml_bf16_t *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
@@ -5732,7 +5780,23 @@ static void ggml_compute_forward_get_rows_f32(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+        if (i01 < 0 || i01 >= ne01) {
+            GGML_LOG_ERROR(
+                    "[GET_ROWS_OOB] dst='%s' src0='%s' src1='%s' "
+                    "src0_type=%s src0_shape=[%lld,%lld,%lld,%lld] "
+                    "src1_type=%s src1_shape=[%lld,%lld,%lld,%lld] "
+                    "index=%lld valid_range=[0,%lld) flat_row=%lld coords=[%lld,%lld,%lld] ith=%d/%d\n",
+                    dst->name, src0->name, src1->name,
+                    ggml_type_name(src0->type),
+                    (long long) src0->ne[0], (long long) src0->ne[1],
+                    (long long) src0->ne[2], (long long) src0->ne[3],
+                    ggml_type_name(src1->type),
+                    (long long) src1->ne[0], (long long) src1->ne[1],
+                    (long long) src1->ne[2], (long long) src1->ne[3],
+                    (long long) i01, (long long) ne01, (long long) i,
+                    (long long) i10, (long long) i11, (long long) i12, ith, nth);
+            GGML_ABORT("GET_ROWS index out of range");
+        }
 
         ggml_vec_cpy_f32(nc,
                 (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3),

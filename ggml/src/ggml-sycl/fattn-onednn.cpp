@@ -32,6 +32,12 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     GGML_UNUSED(use_shape_limit);
     return false;
 #else
+    // oneDNN SDPA consumes a materialized additive mask and does not interpret
+    // GGML's indexed-bias side inputs (src[6:7]). Route those nodes to the
+    // SYCL MKL online-softmax implementation instead.
+    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+        return false;
+    }
     if (!g_ggml_sycl_fa_onednn) {
         return false;
     }
