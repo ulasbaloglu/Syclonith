@@ -694,6 +694,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
+    // This graph consumes token IDs directly. llm_graph_input_embd::set_input()
+    // only uploads ubatch->token when path_tok is enabled; leaving it false
+    // makes GET_ROWS read uninitialized token IDs during DFlash drafting.
+    inp->path_tok = true;
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
     res->t_inp_tokens = inp->tokens;
@@ -937,6 +941,8 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
+    // The DSpark/DSV4 token-decoder path has the same direct token input contract.
+    inp->path_tok = true;
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
 
