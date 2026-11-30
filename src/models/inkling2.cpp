@@ -211,10 +211,33 @@ ggml_tensor * llama_model_inkling2::graph::convolve(ggml_tensor * cur, ggml_tens
     if (dynamic) {
         const int64_t heads = dynamic->ne[0]/kernel;
         dynamic = ggml_reshape_3d(ctx0, dynamic, kernel, heads, n_tokens);
+
+        // For a single sequence, transpose/contiguize the complete convolution window
+        // once and take each lag as a view. The old path materialised one full
+        // [channels, n_tokens] CONT for every lag. Keep the original path for multiple
+        // sequences, where a per-lag slice is not contiguous across sequence boundaries.
+        static const bool use_shared_dynamic_window = [] {
+            const char * env = std::getenv("INK_DYN_WINDOW_SHARED_CONT");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        const bool can_share_dynamic_window = use_shared_dynamic_window && ns == 1 && nt == n_tokens;
+        ggml_tensor * dynamic_window_source = can_share_dynamic_window
+            ? ggml_cont(ctx0, ggml_transpose(ctx0, x))
+            : nullptr;
+
         for (int64_t lag = 0; lag < kernel; ++lag) {
             auto * tap = ggml_view_3d(ctx0, dynamic, 1, heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
-            auto * window = ggml_view_3d(ctx0, x, nt, channels, ns, x->nb[1], x->nb[2], (kernel - 1 - lag)*x->nb[0]);
-            window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            ggml_tensor * window;
+            if (dynamic_window_source != nullptr) {
+                const int64_t start = kernel - 1 - lag;
+                window = ggml_view_3d(ctx0, dynamic_window_source, channels, nt, 1,
+                        dynamic_window_source->nb[1], dynamic_window_source->nb[2],
+                        (size_t) start * dynamic_window_source->nb[1]);
+                GGML_ASSERT(ggml_is_contiguous(window));
+            } else {
+                window = ggml_view_3d(ctx0, x, nt, channels, ns, x->nb[1], x->nb[2], (kernel - 1 - lag)*x->nb[0]);
+                window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            }
             window = ggml_reshape_3d(ctx0, window, channels/heads, heads, n_tokens);
             auto * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), channels, n_tokens);
             out = ggml_add(ctx0, out, term);
