@@ -494,21 +494,31 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    const int64_t selector_vocab = model.dflash_selector_next->ne[1];
-    if (model.dflash_selector_prev->ne[1] != selector_vocab ||
-            selector_vocab != (int64_t) model.vocab.n_tokens() ||
-            res->t_logits->ne[0] < selector_vocab) {
-        throw std::runtime_error("DFlash2 selector vocabulary does not match the draft tokenizer or output logits");
+    // Candidate IDs are consumed by the target model, so the selector must
+    // never rank padded draft/output rows that are outside the target tokenizer.
+    // This matters when a draft GGUF stores padded vocabulary rows (e.g. 201024)
+    // while the target tokenizer has fewer real tokens (e.g. 200058).
+    const llama_model * target_model = &model;
+    if (g.cparams.ctx_other != nullptr) {
+        target_model = llama_get_model(g.cparams.ctx_other);
+    }
+    const int64_t target_vocab = (int64_t) target_model->vocab.n_tokens();
+    const int64_t selector_prev_vocab = model.dflash_selector_prev->ne[1];
+    const int64_t selector_next_vocab = model.dflash_selector_next->ne[1];
+
+    if (target_vocab <= 0 || selector_prev_vocab < target_vocab ||
+            selector_next_vocab < target_vocab || res->t_logits->ne[0] < target_vocab) {
+        throw std::runtime_error("DFlash2 selector vocabulary is smaller than the target tokenizer or output logits");
     }
 
     ggml_tensor * selector_logits = res->t_logits;
-    if (selector_logits->ne[0] != selector_vocab) {
+    if (selector_logits->ne[0] != target_vocab) {
         selector_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, selector_logits,
-                selector_vocab, n_tokens, selector_logits->nb[1], 0));
+                target_vocab, n_tokens, selector_logits->nb[1], 0));
     }
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, selector_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, selector_logits, 1, selector_vocab, n_tokens);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, selector_logits, 1, target_vocab, n_tokens);
     ggml_tensor * unary_rows  = ggml_get_rows(ctx0, logits_rows, candidates);
     ggml_set_name(unary_rows, "dflash_selector_unary_rows");
     ggml_tensor * unary       = ggml_reshape_2d(ctx0, unary_rows, top_k, n_tokens);
