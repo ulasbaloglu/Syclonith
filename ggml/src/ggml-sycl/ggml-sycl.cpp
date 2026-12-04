@@ -7212,6 +7212,19 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    if (g_ggml_sycl_debug) {
+        int n_rope = 0;
+        int n_view = 0;
+        int n_set_rows = 0;
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            n_rope += cgraph->nodes[j]->op == GGML_OP_ROPE;
+            n_view += cgraph->nodes[j]->op == GGML_OP_VIEW;
+            n_set_rows += cgraph->nodes[j]->op == GGML_OP_SET_ROWS;
+        }
+        GGML_SYCL_DEBUG("[SYCL][ROPE-FUSION-TRACE] graph nodes=%d rope=%d view=%d set_rows=%d\n",
+                        cgraph->n_nodes, n_rope, n_view, n_set_rows);
+    }
+
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -7247,6 +7260,60 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
             continue;
+        }
+
+        // Trace ROPE graph shape and fusion eligibility when GGML_SYCL_DEBUG=1.
+        // This distinguishes an unsupported graph/layout from a patch that is not
+        // present in the binary or a model graph that contains no ROPE operation.
+        if (node->op == GGML_OP_ROPE) {
+            const ggml_tensor * view = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+            const ggml_tensor * set_rows = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+            const bool has_chain = view != nullptr && set_rows != nullptr &&
+                view->op == GGML_OP_VIEW && set_rows->op == GGML_OP_SET_ROWS;
+
+            if (has_chain) {
+                const ggml_tensor * pos = node->src[1];
+                const ggml_tensor * rows = set_rows->src[0];
+                const ggml_tensor * ids = set_rows->src[1];
+                const ggml_tensor * dst = set_rows->src[2];
+                const int mode = ggml_get_op_params_i32(node, 2);
+                const bool can_fuse = ggml_sycl_can_fuse(
+                    cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {});
+
+                GGML_SYCL_DEBUG(
+                    "[SYCL][ROPE-FUSION-TRACE] idx=%d mode=%d can_fuse=%d src0_type=%s src0_ne=[%lld,%lld,%lld,%lld] "
+                    "pos_type=%s pos_ne=[%lld,%lld,%lld,%lld] view_ne=[%lld,%lld,%lld,%lld] "
+                    "rows_type=%s ids_type=%s ids_ne=[%lld,%lld,%lld,%lld] dst_type=%s dst_ne=[%lld,%lld,%lld,%lld]\n",
+                    i, mode, (int) can_fuse,
+                    ggml_type_name(node->src[0]->type),
+                    (long long) node->src[0]->ne[0], (long long) node->src[0]->ne[1],
+                    (long long) node->src[0]->ne[2], (long long) node->src[0]->ne[3],
+                    pos ? ggml_type_name(pos->type) : "null",
+                    pos ? (long long) pos->ne[0] : 0, pos ? (long long) pos->ne[1] : 0,
+                    pos ? (long long) pos->ne[2] : 0, pos ? (long long) pos->ne[3] : 0,
+                    (long long) view->ne[0], (long long) view->ne[1],
+                    (long long) view->ne[2], (long long) view->ne[3],
+                    rows ? ggml_type_name(rows->type) : "null",
+                    ids ? ggml_type_name(ids->type) : "null",
+                    ids ? (long long) ids->ne[0] : 0, ids ? (long long) ids->ne[1] : 0,
+                    ids ? (long long) ids->ne[2] : 0, ids ? (long long) ids->ne[3] : 0,
+                    dst ? ggml_type_name(dst->type) : "null",
+                    dst ? (long long) dst->ne[0] : 0, dst ? (long long) dst->ne[1] : 0,
+                    dst ? (long long) dst->ne[2] : 0, dst ? (long long) dst->ne[3] : 0);
+
+                if (can_fuse) {
+                    GGML_SYCL_DEBUG("[SYCL][ROPE-FUSION-TRACE] SELECTED fused ROPE -> VIEW -> SET_ROWS at node %d\n", i);
+                    ggml_sycl_rope_fused(*sycl_ctx, node, cgraph->nodes[i + 2]);
+                    i += 2;
+                    continue;
+                }
+            } else {
+                GGML_SYCL_DEBUG(
+                    "[SYCL][ROPE-FUSION-TRACE] idx=%d no adjacent ROPE -> VIEW -> SET_ROWS chain; next=%s next2=%s\n",
+                    i,
+                    view ? ggml_op_name(view->op) : "<end>",
+                    set_rows ? ggml_op_name(set_rows->op) : "<end>");
+            }
         }
 #ifndef NDEBUG
         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
