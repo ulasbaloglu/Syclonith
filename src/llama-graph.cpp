@@ -2535,7 +2535,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const char * e = getenv("GGML_SYCL_MOE_DOWN_SUM");
         return e != nullptr ? atoi(e) > 0 : down_sum_sycl_default;
     }();
-    static const bool down_sum_sycl = down_sum_allowed && down_sum_sycl_setting;
+    // Flint currently produces incorrect long-prefill output when the SYCL
+    // MoE down-sum graph path is selected. Keep Flint on the normal per-expert
+    // down-projection path, even when the build default or runtime flag enables it.
+    const bool down_sum_sycl_model_allowed = arch != LLM_ARCH_FLINT;
+    const bool down_sum_sycl = down_sum_allowed && down_sum_sycl_setting && down_sum_sycl_model_allowed;
     const bool down_sum_common = n_tokens > 1024 && !weight_before_ffn && !down_exps_b && !down_exps_s &&
         arch != LLM_ARCH_MISTRAL4 && loras->empty() &&
         hparams.n_expert_used(il) == (uint32_t) n_expert_used && n_expert_used > 1;
@@ -2562,7 +2566,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return moe_out;
     }
 
+    // Flint's routed down projection can overflow F16 when the activation
+    // magnitude is large. Scale each [expert, token] activation row by a
+    // power of two, then restore that scale on the projected expert output.
+    ggml_tensor * flint_down_scale = nullptr;
+    if (arch == LLM_ARCH_FLINT) {
+        constexpr float k_log2_e = 1.4426950408889634f;
+        constexpr float k_ln_2   = 0.6931471805599453f;
+        ggml_tensor * amax = ggml_pool_1d(ctx0, ggml_abs(ctx0, cur),
+                GGML_OP_POOL_MAX, cur->ne[0], cur->ne[0], 0);
+        ggml_tensor * e = ggml_scale(ctx0, amax, 1.0f/1024.0f);
+        e = ggml_log(ctx0, e);
+        e = ggml_scale(ctx0, e, k_log2_e);
+        e = ggml_ceil(ctx0, e);
+        e = ggml_clamp(ctx0, e, 0.0f, 127.0f);
+        e = ggml_scale(ctx0, e, k_ln_2);
+        flint_down_scale = ggml_exp(ctx0, e);
+        cur = ggml_div(ctx0, cur, flint_down_scale);
+    }
+
     experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+    if (flint_down_scale) {
+        experts = ggml_mul(ctx0, experts, flint_down_scale);
+    }
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);

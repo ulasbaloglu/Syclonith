@@ -41,6 +41,7 @@ enum llm_arch {
     LLM_ARCH_SENSENOVA_U1,
     LLM_ARCH_QWEN3,
     LLM_ARCH_QWEN3MOE,
+    LLM_ARCH_FLINT,
     LLM_ARCH_QWEN3NEXT,
     LLM_ARCH_QWEN3VL,
     LLM_ARCH_QWEN3VLMOE,
@@ -681,6 +682,10 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_DOWN,    // qwen4exp
     LLM_TENSOR_HC_FFN_UP,      // qwen4exp
     LLM_TENSOR_HC_FFN_INJECT,  // qwen4exp
+    LLM_TENSOR_HC_ATTN_DOWN_INJECT, // qwen4exp: [hc_attn_down | hc_attn_inject]
+    LLM_TENSOR_HC_FFN_DOWN_INJECT,  // qwen4exp: [hc_ffn_down | hc_ffn_inject]
+    LLM_TENSOR_ATTN_QKV_GATE,       // qwen4exp: [attn_qkv | attn_gate]
+    LLM_TENSOR_SSM_BETA_ALPHA_CAT,  // qwen4exp: [ssm_beta | ssm_alpha]
     LLM_TENSOR_PLE_KEY,        // qwen4exp
     LLM_TENSOR_PLE_VALUE,      // qwen4exp
     LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp

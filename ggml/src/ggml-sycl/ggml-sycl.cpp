@@ -4193,13 +4193,14 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
         const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
         GGML_ASSERT(to_fp16_sycl != nullptr);
         to_fp16_sycl(src1_f16, src1_f16_alloc.get(), ne_src1, queue);
+        // same element layout as src1, so s11, s12, s13 still apply (also for oneMKL when oneDNN is disabled at runtime)
+        src1_f16 = src1_f16_alloc.get();
 # else
         const int64_t ne_src1 = ggml_nelements(src1);
         src1_f16_alloc.alloc(ne_src1);
         const to_fp16_nc_sycl_t to_fp16_nc_sycl = ggml_get_to_fp16_nc_sycl(src1->type);
         GGML_ASSERT(to_fp16_nc_sycl != nullptr);
         to_fp16_nc_sycl(src1_f16, src1_f16_alloc.get(), ne10, ne11, ne12, ne13, s11, s12, s13, queue);
-#endif
 
         src1_f16 = src1_f16_alloc.get();
         s11      = ne10;
@@ -4207,6 +4208,7 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
         s13      = ne12 * s12;
 
         is_src1_cont_2 = true;
+#endif
     }
 
     ggml_sycl_pool_alloc<sycl::half> dst_f16(ctx.pool());
@@ -4243,57 +4245,14 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             int64_t str_b1 = nb11 / type_size_src1;
             int64_t str_b2 = nb12 / type_size_src1;
 
-            auto launch_gemm_for_batches = [&ctx, queue](const sycl::half *src0,
-                                                const sycl::half *src1, float *dst,
-                                                int64_t a0, int64_t a1, int64_t batcha,
-                                                int64_t /*b0*/, int64_t b1, int64_t batchb,
-                                                int64_t sa0, int64_t sa1, int64_t sa2,
-                                                int64_t sb0, int64_t sb1, int64_t sb2,
-                                                int64_t sd2) {
-                bool supported_broadcast = batchb == batcha ? true
-                        : batchb == 1 || batcha == 1        ? true
-                                                            : false;
-                if (supported_broadcast) {
-                    DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0,
-                            DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2, src1,
-                            DnnlGemmWrapper::to_dt<sycl::half>(), sb0, sb1, sb2, dst,
-                            DnnlGemmWrapper::to_dt<float>(), queue, batcha, batchb);
-                } else {
-                    // iterate over batches from smaller set of matrices (matrix 0)
-                    int64_t batches0 = batcha;
-                    int64_t batches1 = batchb;
-
-                    if (batches0 > batches1) {
-                        int64_t num_mul_mats = batches1;
-                        int64_t sub_batch = batches0 / num_mul_mats;
-                        // src0 is batched and bigger, shift and multiply with src1
-                        for (int64_t i0 = 0; i0 < num_mul_mats; i0++) {
-                            const sycl::half *src0_shifted = src0 + (sa2 * i0 * sub_batch);
-                            const sycl::half *src1_shifted = src1 + (sb2 * i0);
-                            float *dst_shifted = dst + (sd2 * i0 * sub_batch);
-                            DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0_shifted,
-                                    DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
-                                    src1_shifted, DnnlGemmWrapper::to_dt<sycl::half>(), sb0,
-                                    sb1, sb2, dst_shifted, DnnlGemmWrapper::to_dt<float>(),
-                                    queue, sub_batch, 1);
-                        }
-                    } else {
-                        int64_t num_mul_mats = batches0;
-                        int64_t sub_batch = batches1 / num_mul_mats;
-                        // src1 is batched and bigger, shift and multiply with src0
-                        for (int64_t i1 = 0; i1 < num_mul_mats; i1++) {
-                            const sycl::half *src0_shifted = src0 + (sa2 * i1);
-                            const sycl::half *src1_shifted = src1 + (sb2 * i1 * sub_batch);
-                            float *dst_shifted = dst + (sd2 * i1 * sub_batch);
-                            DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0_shifted,
-                                    DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
-                                    src1_shifted, DnnlGemmWrapper::to_dt<sycl::half>(), sb0,
-                                    sb1, sb2, dst_shifted, DnnlGemmWrapper::to_dt<float>(),
-                                    queue, 1, sub_batch);
-                        }
-                    }
-                }
-            };
+            auto launch_gemm_for_batches =
+                [&ctx, queue](const sycl::half * src0, const sycl::half * src1, float * dst, int64_t a0, int64_t a1,
+                              int64_t batcha, int64_t /*b0*/, int64_t b1, int64_t batchb, int64_t sa0, int64_t sa1,
+                              int64_t sa2, int64_t sb0, int64_t sb1, int64_t sb2, int64_t /*sd2*/) {
+                    DnnlGemmWrapper::gemm(ctx, a1, b1, a0, src0, DnnlGemmWrapper::to_dt<sycl::half>(), sa0, sa1, sa2,
+                                          src1, DnnlGemmWrapper::to_dt<sycl::half>(), sb0, sb1, sb2, dst,
+                                          DnnlGemmWrapper::to_dt<float>(), queue, batcha, batchb);
+                };
 
             const bool cont_batches_dim2_a = nb02 * ne02 == nb03;
             const bool cont_batches_dim2_b = nb12 * ne12 == nb13;
@@ -7253,6 +7212,19 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    if (g_ggml_sycl_debug) {
+        int n_rope = 0;
+        int n_view = 0;
+        int n_set_rows = 0;
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            n_rope += cgraph->nodes[j]->op == GGML_OP_ROPE;
+            n_view += cgraph->nodes[j]->op == GGML_OP_VIEW;
+            n_set_rows += cgraph->nodes[j]->op == GGML_OP_SET_ROWS;
+        }
+        GGML_SYCL_DEBUG("[SYCL][ROPE-FUSION-TRACE] graph nodes=%d rope=%d view=%d set_rows=%d\n",
+                        cgraph->n_nodes, n_rope, n_view, n_set_rows);
+    }
+
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -7288,6 +7260,60 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
             continue;
+        }
+
+        // Trace ROPE graph shape and fusion eligibility when GGML_SYCL_DEBUG=1.
+        // This distinguishes an unsupported graph/layout from a patch that is not
+        // present in the binary or a model graph that contains no ROPE operation.
+        if (node->op == GGML_OP_ROPE) {
+            const ggml_tensor * view = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
+            const ggml_tensor * set_rows = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+            const bool has_chain = view != nullptr && set_rows != nullptr &&
+                view->op == GGML_OP_VIEW && set_rows->op == GGML_OP_SET_ROWS;
+
+            if (has_chain) {
+                const ggml_tensor * pos = node->src[1];
+                const ggml_tensor * rows = set_rows->src[0];
+                const ggml_tensor * ids = set_rows->src[1];
+                const ggml_tensor * dst = set_rows->src[2];
+                const int mode = ggml_get_op_params_i32(node, 2);
+                const bool can_fuse = ggml_sycl_can_fuse(
+                    cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {});
+
+                GGML_SYCL_DEBUG(
+                    "[SYCL][ROPE-FUSION-TRACE] idx=%d mode=%d can_fuse=%d src0_type=%s src0_ne=[%lld,%lld,%lld,%lld] "
+                    "pos_type=%s pos_ne=[%lld,%lld,%lld,%lld] view_ne=[%lld,%lld,%lld,%lld] "
+                    "rows_type=%s ids_type=%s ids_ne=[%lld,%lld,%lld,%lld] dst_type=%s dst_ne=[%lld,%lld,%lld,%lld]\n",
+                    i, mode, (int) can_fuse,
+                    ggml_type_name(node->src[0]->type),
+                    (long long) node->src[0]->ne[0], (long long) node->src[0]->ne[1],
+                    (long long) node->src[0]->ne[2], (long long) node->src[0]->ne[3],
+                    pos ? ggml_type_name(pos->type) : "null",
+                    pos ? (long long) pos->ne[0] : 0, pos ? (long long) pos->ne[1] : 0,
+                    pos ? (long long) pos->ne[2] : 0, pos ? (long long) pos->ne[3] : 0,
+                    (long long) view->ne[0], (long long) view->ne[1],
+                    (long long) view->ne[2], (long long) view->ne[3],
+                    rows ? ggml_type_name(rows->type) : "null",
+                    ids ? ggml_type_name(ids->type) : "null",
+                    ids ? (long long) ids->ne[0] : 0, ids ? (long long) ids->ne[1] : 0,
+                    ids ? (long long) ids->ne[2] : 0, ids ? (long long) ids->ne[3] : 0,
+                    dst ? ggml_type_name(dst->type) : "null",
+                    dst ? (long long) dst->ne[0] : 0, dst ? (long long) dst->ne[1] : 0,
+                    dst ? (long long) dst->ne[2] : 0, dst ? (long long) dst->ne[3] : 0);
+
+                if (can_fuse) {
+                    GGML_SYCL_DEBUG("[SYCL][ROPE-FUSION-TRACE] SELECTED fused ROPE -> VIEW -> SET_ROWS at node %d\n", i);
+                    ggml_sycl_rope_fused(*sycl_ctx, node, cgraph->nodes[i + 2]);
+                    i += 2;
+                    continue;
+                }
+            } else {
+                GGML_SYCL_DEBUG(
+                    "[SYCL][ROPE-FUSION-TRACE] idx=%d no adjacent ROPE -> VIEW -> SET_ROWS chain; next=%s next2=%s\n",
+                    i,
+                    view ? ggml_op_name(view->op) : "<end>",
+                    set_rows ? ggml_op_name(set_rows->op) : "<end>");
+            }
         }
 #ifndef NDEBUG
         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));

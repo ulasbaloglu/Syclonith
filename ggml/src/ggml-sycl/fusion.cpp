@@ -2,6 +2,7 @@
 #include "binbcast.hpp"
 
 #include <algorithm>
+#include <cstdint>
 
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
@@ -82,6 +83,117 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
     return true;
 }
 
+static bool ggml_sycl_tensor_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+
+    const std::uintptr_t a_begin = reinterpret_cast<std::uintptr_t>(a->data);
+    const std::uintptr_t b_begin = reinterpret_cast<std::uintptr_t>(b->data);
+    const std::uintptr_t a_end   = a_begin + ggml_nbytes(a);
+    const std::uintptr_t b_end   = b_begin + ggml_nbytes(b);
+
+    return a_begin < b_end && b_begin < a_end;
+}
+
+// The fused RoPE kernel writes directly into SET_ROWS' destination.  Keep this
+// matcher narrower than CUDA's: the SYCL scatter implementation handles NORMAL,
+// NEOX and IMROPE RoPE (not MROPE/VISION), F32/F16 data, and I64 row indices.
+// NEOX remains restricted to full-dimension, zero-offset rotation; IMROPE uses
+// the multi-RoPE scatter path with validated packed position and rotation ranges.
+static bool ggml_sycl_should_fuse_rope_set_rows(const ggml_tensor * rope,
+                                                const ggml_tensor * view,
+                                                const ggml_tensor * set_rows) {
+    if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = rope->src[0];
+    const ggml_tensor * pos  = rope->src[1];
+    const ggml_tensor * dst  = set_rows->src[2];
+    const ggml_tensor * ids  = set_rows->src[1];
+
+    if (src0 == nullptr || pos == nullptr || dst == nullptr || ids == nullptr || set_rows->src[0] != view) {
+        return false;
+    }
+
+    // The scatter kernel uses row_indices[i2] and has no fourth-dimension
+    // destination offset.  Restrict both sides to the layouts it can address.
+    if (src0->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    // SYCL rope.cpp reads positions as a packed int32_t array; the fused scatter
+    // reads row indices as a packed int64_t array.
+    if (pos->type != GGML_TYPE_I32 || ids->type != GGML_TYPE_I64 ||
+        !ggml_is_contiguous(pos) || !ggml_is_contiguous(ids)) {
+        return false;
+    }
+    if (rope->src[2] != nullptr && !ggml_is_contiguous(rope->src[2])) {
+        return false;
+    }
+
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (rope->type != src0->type || view->type != rope->type) {
+        return false;
+    }
+
+    // The current fused kernel supports F32 -> F32/F16 and F16 -> F16.
+    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_F16 && set_rows->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (dst->type != set_rows->type || dst->ne[0] != view->ne[0] ||
+        set_rows->nb[1] == 0 || set_rows->nb[1] % ggml_type_size(set_rows->type) != 0) {
+        return false;
+    }
+
+    // SET_ROWS writes in-place into dst.  The fused kernel reads these tensors
+    // while writing dst, so reject aliases that the unfused two-step path handles
+    // safely through its materialised RoPE intermediate.
+    if (ggml_sycl_tensor_ranges_overlap(set_rows, src0) ||
+        ggml_sycl_tensor_ranges_overlap(set_rows, pos) ||
+        ggml_sycl_tensor_ranges_overlap(set_rows, ids) ||
+        ggml_sycl_tensor_ranges_overlap(set_rows, rope->src[2])) {
+        return false;
+    }
+
+    // VIEW must flatten the RoPE head and channel dimensions exactly as SET_ROWS expects.
+    if (!ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1]) {
+        return false;
+    }
+
+    const int mode = ggml_get_op_params_i32(rope, 2);
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_IMROPE) {
+        return false;
+    }
+
+    const int n_dims = ggml_get_op_params_i32(rope, 1);
+    const int n_offs = ggml_get_op_params_i32(rope, 15);
+    if (mode == GGML_ROPE_TYPE_NEOX &&
+        (n_dims != src0->ne[0] || n_offs != 0)) {
+        return false;
+    }
+
+    // IM-RoPE consumes four packed position streams (temporal, height, width,
+    // and the remaining spatial position) with one value per source token.
+    // The scatter indexing also supports an even-aligned partial rotation range.
+    if (mode == GGML_ROPE_TYPE_IMROPE &&
+        (n_dims <= 0 || (n_dims & 1) != 0 || n_offs < 0 || (n_offs & 1) != 0 ||
+         n_dims > src0->ne[0] - n_offs || src0->ne[2] > INT64_MAX / 4 ||
+         pos->ne[0] != src0->ne[2] * 4 || pos->ne[1] != 1 || pos->ne[2] != 1 ||
+         pos->ne[3] != 1 || view->ne[1] != src0->ne[2] || ids->ne[0] != src0->ne[2])) {
+        return false;
+    }
+
+    return true;
+}
+
 // the unary ops the fused unary chains in element_wise.cpp have a functor for
 static bool ggml_sycl_fused_unary_has_kernel(ggml_unary_op unary_op) {
     return unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_SIGMOID ||
@@ -119,6 +231,26 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         }
 
         return ggml_sycl_should_fuse_mul_mat_glu(gate, up, glu);
+    }
+
+    // ROPE -> VIEW -> SET_ROWS: ggml_sycl_rope_fused() writes the rotated rows
+    // straight into SET_ROWS' destination, eliding both the intermediate ROPE
+    // materialisation and the subsequent row-scatter kernel.
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ROPE &&
+        ops.begin()[1] == GGML_OP_VIEW && ops.begin()[2] == GGML_OP_SET_ROWS) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+
+        const ggml_tensor * rope     = cgraph->nodes[node_idx];
+        const ggml_tensor * view     = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
+
+        if (!ggml_check_edges(cgraph, node_idx, { { 1, 0, 0 }, { 2, 0, 1 } })) {
+            return false;
+        }
+
+        return ggml_sycl_should_fuse_rope_set_rows(rope, view, set_rows);
     }
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {

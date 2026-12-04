@@ -118,4 +118,5 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
         cur = build_layer(il, il, visit, cur, blocks);
     }
     build_output(cur, blocks);
+    profile_graph();
 }

@@ -2,6 +2,7 @@
 #include "../llama-memory-hybrid-iswa.h"
 
 #include <cstdlib>
+#include <cstring>
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
@@ -210,10 +211,33 @@ ggml_tensor * llama_model_inkling2::graph::convolve(ggml_tensor * cur, ggml_tens
     if (dynamic) {
         const int64_t heads = dynamic->ne[0]/kernel;
         dynamic = ggml_reshape_3d(ctx0, dynamic, kernel, heads, n_tokens);
+
+        // For a single sequence, transpose/contiguize the complete convolution window
+        // once and take each lag as a view. The old path materialised one full
+        // [channels, n_tokens] CONT for every lag. Keep the original path for multiple
+        // sequences, where a per-lag slice is not contiguous across sequence boundaries.
+        static const bool use_shared_dynamic_window = [] {
+            const char * env = std::getenv("INK_DYN_WINDOW_SHARED_CONT");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        const bool can_share_dynamic_window = use_shared_dynamic_window && ns == 1 && nt == n_tokens;
+        ggml_tensor * dynamic_window_source = can_share_dynamic_window
+            ? ggml_cont(ctx0, ggml_transpose(ctx0, x))
+            : nullptr;
+
         for (int64_t lag = 0; lag < kernel; ++lag) {
             auto * tap = ggml_view_3d(ctx0, dynamic, 1, heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
-            auto * window = ggml_view_3d(ctx0, x, nt, channels, ns, x->nb[1], x->nb[2], (kernel - 1 - lag)*x->nb[0]);
-            window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            ggml_tensor * window;
+            if (dynamic_window_source != nullptr) {
+                const int64_t start = kernel - 1 - lag;
+                window = ggml_view_3d(ctx0, dynamic_window_source, channels, nt, 1,
+                        dynamic_window_source->nb[1], dynamic_window_source->nb[2],
+                        (size_t) start * dynamic_window_source->nb[1]);
+                GGML_ASSERT(ggml_is_contiguous(window));
+            } else {
+                window = ggml_view_3d(ctx0, x, nt, channels, ns, x->nb[1], x->nb[2], (kernel - 1 - lag)*x->nb[0]);
+                window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+            }
             window = ggml_reshape_3d(ctx0, window, channels/heads, heads, n_tokens);
             auto * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), channels, n_tokens);
             out = ggml_add(ctx0, out, term);
@@ -426,6 +450,122 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, int visit
     return cur;
 }
 
+void llama_model_inkling2::graph::profile_graph() const {
+    const char * env = std::getenv("INK_GRAPH_PROFILE");
+    if (env == nullptr || std::atoi(env) == 0) {
+        return;
+    }
+
+    struct op_stats {
+        uint64_t count = 0;
+        uint64_t output_bytes = 0;
+    };
+
+    std::map<ggml_op, op_stats> stats;
+    uint64_t depth_mix_block_bytes = 0;
+    uint64_t depth_mix_current_bytes = 0;
+    uint64_t dynamic_window_cont_bytes = 0;
+    uint64_t dynamic_window_cont_count = 0;
+    uint64_t depth_stack_concat_bytes = 0;
+    uint64_t depth_stack_concat_count = 0;
+    uint64_t conv_window_concat_bytes = 0;
+    uint64_t conv_window_concat_count = 0;
+    long double mul_mat_flops = 0.0L;
+
+    auto bytes = [](const ggml_tensor * t) -> uint64_t {
+        return t == nullptr ? 0 : (uint64_t) ggml_nbytes(t);
+    };
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    ggml_tensor ** nodes = ggml_graph_nodes(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * node = nodes[i];
+        if (node == nullptr) {
+            continue;
+        }
+
+        switch (node->op) {
+            case GGML_OP_CONT:
+            case GGML_OP_CONCAT:
+            case GGML_OP_CPY:
+            case GGML_OP_MUL:
+            case GGML_OP_ADD:
+            case GGML_OP_CLIP_NORM:
+            case GGML_OP_DEPTH_MIX:
+            case GGML_OP_SSM_CONV:
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_MUL_MAT_ID:
+            case GGML_OP_ARGSORT:
+            case GGML_OP_TOP_K:
+            case GGML_OP_FLASH_ATTN_EXT:
+            case GGML_OP_REL_MASK:
+                stats[node->op].count++;
+                stats[node->op].output_bytes += bytes(node);
+                break;
+            default:
+                break;
+        }
+
+        if (node->op == GGML_OP_DEPTH_MIX) {
+            depth_mix_block_bytes += bytes(node->src[2]);
+            depth_mix_current_bytes += bytes(node->src[1]);
+        } else if (node->op == GGML_OP_CONT && node->src[0] != nullptr &&
+                   node->src[0]->op == GGML_OP_TRANSPOSE &&
+                   node->src[0]->src[0] != nullptr &&
+                   node->src[0]->src[0]->op == GGML_OP_VIEW &&
+                   node->src[0]->src[0]->src[0] != nullptr &&
+                   node->src[0]->src[0]->src[0]->op == GGML_OP_CONCAT) {
+            // Inkling2 dynamic K/V convolution explicitly materializes each
+            // lagged window as CONT(TRANSPOSE(VIEW(CONCAT(...)))).
+            dynamic_window_cont_count++;
+            dynamic_window_cont_bytes += bytes(node);
+        } else if (node->op == GGML_OP_CONCAT) {
+            int32_t axis = 0;
+            std::memcpy(&axis, node->op_params, sizeof(axis));
+            if (axis == 1 && node->ne[0] == n_embd && node->ne[2] == n_tokens) {
+                depth_stack_concat_count++;
+                depth_stack_concat_bytes += bytes(node);
+            } else if (axis == 0) {
+                conv_window_concat_count++;
+                conv_window_concat_bytes += bytes(node);
+            }
+        }
+
+        if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[1] != nullptr) {
+            const ggml_tensor * a = node->src[0];
+            const ggml_tensor * b = node->src[1];
+            const long double batch = (long double) std::max<int64_t>(1, node->ne[2]) *
+                                      (long double) std::max<int64_t>(1, node->ne[3]);
+            mul_mat_flops += 2.0L * (long double) a->ne[0] * (long double) a->ne[1] *
+                             (long double) b->ne[1] * batch;
+        }
+    }
+
+    LLAMA_LOG_INFO("[INK-GRAPH] tokens=%lld layers=%lld graph_nodes=%d embd=%lld ctx=%lld\n",
+            (long long) n_tokens, (long long) n_layer, n_nodes,
+            (long long) n_embd, (long long) n_ctx);
+    for (const auto & entry : stats) {
+        const op_stats & st = entry.second;
+        LLAMA_LOG_INFO("[INK-GRAPH] op=%-16s count=%llu output=%.2f MiB\n",
+                ggml_op_name(entry.first), (unsigned long long) st.count,
+                (double) st.output_bytes / (1024.0 * 1024.0));
+    }
+    LLAMA_LOG_INFO("[INK-GRAPH] depth_mix_block_inputs=%.2f MiB depth_mix_current_inputs=%.2f MiB\n",
+            (double) depth_mix_block_bytes / (1024.0 * 1024.0),
+            (double) depth_mix_current_bytes / (1024.0 * 1024.0));
+    LLAMA_LOG_INFO("[INK-GRAPH] depth_stack_concat_count=%llu output=%.2f MiB\n",
+            (unsigned long long) depth_stack_concat_count,
+            (double) depth_stack_concat_bytes / (1024.0 * 1024.0));
+    LLAMA_LOG_INFO("[INK-GRAPH] dynamic_window_cont_count=%llu output=%.2f MiB\n",
+            (unsigned long long) dynamic_window_cont_count,
+            (double) dynamic_window_cont_bytes / (1024.0 * 1024.0));
+    LLAMA_LOG_INFO("[INK-GRAPH] conv_window_concat_count=%llu output=%.2f MiB\n",
+            (unsigned long long) conv_window_concat_count,
+            (double) conv_window_concat_bytes / (1024.0 * 1024.0));
+    LLAMA_LOG_INFO("[INK-GRAPH] MUL_MAT approximate_flops=%.3Lf GFLOP\n",
+            mul_mat_flops / 1.0e9L);
+}
+
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
@@ -459,4 +599,5 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
         cur = build_layer(il, il, il, cur, blocks);
     }
     build_output(cur, blocks);
+    profile_graph();
 }
