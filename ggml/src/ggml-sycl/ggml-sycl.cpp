@@ -6502,6 +6502,570 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+static bool ggml_sycl_moe_swiglu_xmxg_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_FUSED");
+        const char * xmxg_value = std::getenv("GGML_SYCL_MOE_XMXG_Q4K_Q5K");
+#if defined(GGML_SYCL_MOE_GLU_FUSED_DEFAULT)
+        constexpr bool fused_default = true;
+#else
+        constexpr bool fused_default = false;
+#endif
+        // Unset uses the build-time default; an explicit 0/1 remains an override.
+        const bool requested = value == nullptr ? fused_default : std::atoi(value) != 0;
+#if defined(GGML_SYCL_MOE_XMXG_Q4K_Q5K_DEFAULT)
+        constexpr bool xmxg_default = true;
+#else
+        constexpr bool xmxg_default = false;
+#endif
+        const bool xmxg_enabled = xmxg_value == nullptr ? xmxg_default : std::atoi(xmxg_value) != 0;
+        const bool result = requested && xmxg_enabled;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_FUSED: %d (XMXG Q4K/Q5K: %d)\n",
+                      result ? 1 : 0, xmxg_enabled ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+// Match the merged expert gate-up graph:
+//   MUL_MAT_ID -> VIEW(gate), VIEW(up) -> GLU(SWIGLU)
+// The fused kernel writes the GLU output directly, so the projection and both views must
+// have no other consumers. Scaled/bias/LoRA variants remain on the normal graph path.
+// When GGML_SYCL_DEBUG=1, every failed match reports the first useful graph mismatch.
+static bool ggml_sycl_match_mmid_swiglu(const ggml_cgraph * cgraph, int node_idx,
+                                        ggml_tensor ** glu_out, int * last_idx_out) {
+    if (cgraph == nullptr || node_idx < 0 || node_idx >= cgraph->n_nodes) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU] matcher reject: invalid graph/node index (idx=%d)\n", node_idx);
+        }
+        return false;
+    }
+
+    ggml_tensor * mmid = cgraph->nodes[node_idx];
+    auto log_reject = [&](const char * reason, const ggml_tensor * gate, const ggml_tensor * up,
+                          int n_glu, int n_swiglu) {
+        if (!g_ggml_sycl_debug) return;
+        GGML_LOG_INFO(
+            "[SYCL][MOE-GLU] matcher miss: idx=%d reason=%s mmid=%s op=%s ne=[%lld,%lld,%lld,%lld] "
+            "downstream_glu=%d downstream_swiglu=%d gate=%s gate_view_src=%s up=%s up_view_src=%s\n",
+            node_idx, reason, mmid->name, ggml_op_name(mmid->op),
+            (long long) mmid->ne[0], (long long) mmid->ne[1], (long long) mmid->ne[2], (long long) mmid->ne[3],
+            n_glu, n_swiglu,
+            gate ? ggml_op_name(gate->op) : "<null>",
+            gate && gate->view_src ? gate->view_src->name : "<none>",
+            up ? ggml_op_name(up->op) : "<null>",
+            up && up->view_src ? up->view_src->name : "<none>");
+    };
+
+    if (mmid->op != GGML_OP_MUL_MAT_ID ||
+        (mmid->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_mul_mat_id_is_sum(mmid)) {
+        log_reject("not-a-fusible-MUL_MAT_ID", nullptr, nullptr, 0, 0);
+        return false;
+    }
+
+    int n_glu = 0;
+    int n_swiglu = 0;
+    const char * reject_reason = "no-downstream-SwiGLU";
+    const ggml_tensor * diagnostic_gate = nullptr;
+    const ggml_tensor * diagnostic_up = nullptr;
+
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * candidate = cgraph->nodes[j];
+        if (candidate->op != GGML_OP_GLU) {
+            continue;
+        }
+        ++n_glu;
+        if (ggml_get_glu_op(candidate) != GGML_GLU_OP_SWIGLU) {
+            if (n_swiglu == 0) reject_reason = "downstream-GLU-is-not-SwiGLU";
+            continue;
+        }
+        ++n_swiglu;
+
+        ggml_tensor * gate = candidate->src[0];
+        ggml_tensor * up   = candidate->src[1];
+        if (diagnostic_gate == nullptr) {
+            diagnostic_gate = gate;
+            diagnostic_up = up;
+        }
+
+        if (ggml_get_op_params_i32(candidate, 1) != 0) {
+            if (n_swiglu == 1) reject_reason = "swapped-SwiGLU-not-supported";
+            continue;
+        }
+        if (gate == nullptr || up == nullptr) {
+            if (n_swiglu == 1) reject_reason = "missing-gate-or-up-input";
+            continue;
+        }
+        if (gate->op != GGML_OP_VIEW || up->op != GGML_OP_VIEW) {
+            if (n_swiglu == 1) reject_reason = "gate-up-are-not-direct-VIEW-nodes (possible scale/bias/LoRA wrapper)";
+            continue;
+        }
+        if (gate->view_src != mmid || up->view_src != mmid) {
+            if (n_swiglu == 1) reject_reason = "VIEW-base-is-not-MUL_MAT_ID (possible scale/bias wrapper)";
+            continue;
+        }
+        if (mmid->ne[0] % 2 != 0 || gate == up || gate->ne[0] != mmid->ne[0] / 2 ||
+            up->ne[0] != gate->ne[0] ||
+            gate->ne[1] != mmid->ne[1] || up->ne[1] != mmid->ne[1] ||
+            gate->ne[2] != mmid->ne[2] || up->ne[2] != mmid->ne[2] ||
+            gate->type != mmid->type || up->type != mmid->type ||
+            gate->view_offs != 0 || up->view_offs != (size_t) gate->ne[0] * mmid->nb[0] ||
+            gate->nb[0] != mmid->nb[0] || up->nb[0] != mmid->nb[0] ||
+            gate->nb[1] != mmid->nb[1] || up->nb[1] != mmid->nb[1] ||
+            gate->nb[2] != mmid->nb[2] || up->nb[2] != mmid->nb[2]) {
+            if (n_swiglu == 1) reject_reason = "gate-up-VIEW-shape-or-stride-mismatch";
+            continue;
+        }
+
+        bool only_consumers = true;
+        for (int k = node_idx + 1; k < cgraph->n_nodes && only_consumers; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            for (int src = 0; src < GGML_MAX_SRC; ++src) {
+                const ggml_tensor * input = node->src[src];
+                if (input == mmid && node != gate && node != up) {
+                    only_consumers = false;
+                    break;
+                }
+                if ((input == gate || input == up) && node != candidate) {
+                    only_consumers = false;
+                    break;
+                }
+            }
+        }
+        if (!only_consumers) {
+            if (n_swiglu == 1) reject_reason = "projection-or-view-has-another-consumer";
+            continue;
+        }
+
+        // Nodes between the projection and GLU may only be the two non-computing views.
+        bool simple_chain = true;
+        for (int k = node_idx + 1; k < j; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            if (node != gate && node != up && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE) {
+                simple_chain = false;
+                break;
+            }
+        }
+        if (!simple_chain) {
+            if (n_swiglu == 1) reject_reason = "intervening-compute-node-before-SwiGLU";
+            continue;
+        }
+
+        if (glu_out) *glu_out = candidate;
+        if (last_idx_out) *last_idx_out = j;
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO(
+                "[SYCL][MOE-GLU] matcher success: mmid_idx=%d glu_idx=%d mmid=%s gate=%s up=%s "
+                "n_ff=%lld routed_shape=[%lld,%lld]\n",
+                node_idx, j, mmid->name, gate->name, up->name,
+                (long long) gate->ne[0], (long long) mmid->ne[1], (long long) mmid->ne[2]);
+        }
+        return true;
+    }
+
+    log_reject(reject_reason, diagnostic_gate, diagnostic_up, n_glu, n_swiglu);
+    return false;
+}
+
+// Return true when a MUL_MAT_ID is consumed directly by a SWIGLU node. This distinguishes
+// the separate-weight layout from the merged-weight layout (where SWIGLU consumes VIEWs).
+static bool ggml_sycl_mmid_is_direct_swiglu_input(const ggml_cgraph * cgraph,
+                                                   const ggml_tensor * mmid) {
+    if (cgraph == nullptr || mmid == nullptr) return false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU &&
+            (node->src[0] == mmid || node->src[1] == mmid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Match models whose gate and up expert matrices are stored separately:
+//   MUL_MAT_ID(gate) + MUL_MAT_ID(up) -> GLU(SWIGLU)
+// Both projections must use the same activation and expert IDs. We only fuse the unwrapped
+// direct-MMID graph; scale, bias, LoRA, extra consumers and unsupported layouts stay on the
+// original graph path. The first projection in graph order owns the pair and skips through GLU.
+static bool ggml_sycl_match_separate_mmid_swiglu(const ggml_cgraph * cgraph, int node_idx,
+                                                  ggml_tensor ** gate_mmid_out, ggml_tensor ** up_mmid_out,
+                                                  ggml_tensor ** glu_out, int * last_idx_out) {
+    if (cgraph == nullptr || node_idx < 0 || node_idx >= cgraph->n_nodes) return false;
+    ggml_tensor * current = cgraph->nodes[node_idx];
+    auto miss = [&](const char * reason, const ggml_tensor * gate, const ggml_tensor * up,
+                    int gate_idx, int up_idx, int glu_idx) {
+        if (!g_ggml_sycl_debug) return;
+        GGML_LOG_INFO(
+            "[SYCL][MOE-GLU] separate matcher miss: idx=%d reason=%s current=%s gate=%s(gidx=%d) "
+            "up=%s(uidx=%d) glu_idx=%d\n",
+            node_idx, reason, current->name,
+            gate ? gate->name : "<null>", gate_idx,
+            up ? up->name : "<null>", up_idx, glu_idx);
+    };
+
+    if (current->op != GGML_OP_MUL_MAT_ID || (current->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ggml_mul_mat_id_is_sum(current)) {
+        return false;
+    }
+
+    bool saw_direct_swiglu = false;
+    const char * reject_reason = "no-direct-downstream-SwiGLU";
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * glu = cgraph->nodes[j];
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            (glu->src[0] != current && glu->src[1] != current)) {
+            continue;
+        }
+        saw_direct_swiglu = true;
+        if (ggml_get_op_params_i32(glu, 1) != 0) {
+            reject_reason = "swapped-SwiGLU-not-supported";
+            miss(reject_reason, glu->src[0], glu->src[1], -1, -1, j);
+            continue;
+        }
+
+        ggml_tensor * gate = glu->src[0];
+        ggml_tensor * up   = glu->src[1];
+        if (gate == nullptr || up == nullptr || gate == up ||
+            gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID) {
+            reject_reason = "SwiGLU-operands-are-not-two-direct-MUL_MAT_ID-nodes";
+            miss(reject_reason, gate, up, -1, -1, j);
+            continue;
+        }
+
+        int gate_idx = -1;
+        int up_idx = -1;
+        for (int k = 0; k < cgraph->n_nodes; ++k) {
+            if (cgraph->nodes[k] == gate) gate_idx = k;
+            if (cgraph->nodes[k] == up) up_idx = k;
+        }
+        if (gate_idx < 0 || up_idx < 0 || std::max(gate_idx, up_idx) >= j) {
+            reject_reason = "gate-or-up-projection-not-before-SwiGLU";
+            miss(reject_reason, gate, up, gate_idx, up_idx, j);
+            continue;
+        }
+        // The second projection reaches the same GLU later in graph order, but must not
+        // launch a duplicate fusion. It will be skipped when the first projection claims it.
+        if (std::min(gate_idx, up_idx) != node_idx) return false;
+
+        const ggml_tensor * gate_w = gate->src[0];
+        const ggml_tensor * up_w = up->src[0];
+        const ggml_tensor * activation = gate->src[1];
+        const ggml_tensor * expert_ids = gate->src[2];
+        if (gate_w == nullptr || up_w == nullptr || activation == nullptr || expert_ids == nullptr ||
+            up->src[1] != activation || up->src[2] != expert_ids ||
+            gate->src[3] != nullptr || up->src[3] != nullptr) {
+            reject_reason = "gate-up-do-not-share-activation-and-expert-IDs-or-have-extra-inputs";
+            miss(reject_reason, gate, up, gate_idx, up_idx, j);
+            continue;
+        }
+
+        if ((gate->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (up->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_mul_mat_id_is_sum(gate) || ggml_mul_mat_id_is_sum(up) ||
+            (gate_w->type != GGML_TYPE_Q4_K && gate_w->type != GGML_TYPE_Q5_K) ||
+            up_w->type != gate_w->type || gate->type != up->type || gate->type != glu->type ||
+            gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] ||
+            gate->ne[2] != up->ne[2] || gate->ne[3] != up->ne[3] ||
+            gate->ne[0] != glu->ne[0] || gate->ne[1] != glu->ne[1] ||
+            gate->ne[2] != glu->ne[2] || gate->ne[3] != glu->ne[3] ||
+            gate_w->ne[0] != up_w->ne[0] || gate_w->ne[1] != up_w->ne[1] ||
+            gate_w->ne[2] != up_w->ne[2] || gate_w->ne[3] != up_w->ne[3] ||
+            ggml_sycl_src1_prec(gate) != ggml_sycl_src1_prec(up)) {
+            reject_reason = "paired-projection-shape-type-or-precision-mismatch";
+            miss(reject_reason, gate, up, gate_idx, up_idx, j);
+            continue;
+        }
+
+        bool only_consumers = true;
+        for (int k = 0; k < cgraph->n_nodes && only_consumers; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            if (node == glu) continue;
+            for (int src = 0; src < GGML_MAX_SRC; ++src) {
+                if (node->src[src] == gate || node->src[src] == up) {
+                    only_consumers = false;
+                    break;
+                }
+            }
+        }
+        if (!only_consumers) {
+            reject_reason = "gate-or-up-projection-has-another-consumer";
+            miss(reject_reason, gate, up, gate_idx, up_idx, j);
+            continue;
+        }
+
+        bool simple_chain = true;
+        for (int k = node_idx + 1; k < j; ++k) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            if (node != gate && node != up) {
+                simple_chain = false;
+                break;
+            }
+        }
+        if (!simple_chain) {
+            reject_reason = "unrelated-node-between-projections-and-SwiGLU";
+            miss(reject_reason, gate, up, gate_idx, up_idx, j);
+            continue;
+        }
+
+        if (gate_mmid_out) *gate_mmid_out = gate;
+        if (up_mmid_out) *up_mmid_out = up;
+        if (glu_out) *glu_out = glu;
+        if (last_idx_out) *last_idx_out = j;
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO(
+                "[SYCL][MOE-GLU] separate matcher success: first_idx=%d gate_idx=%d up_idx=%d glu_idx=%d "
+                "gate=%s up=%s weight_type=%s M=%lld K=%lld experts=%lld\n",
+                node_idx, gate_idx, up_idx, j, gate->name, up->name,
+                gate_w->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K",
+                (long long) gate_w->ne[1], (long long) gate_w->ne[0], (long long) gate_w->ne[2]);
+        }
+        return true;
+    }
+
+    if (saw_direct_swiglu) {
+        miss(reject_reason, nullptr, nullptr, -1, -1, -1);
+    }
+    return false;
+}
+
+// Execute merged or separate Q4_K/Q5_K MoE gate-up projections and SwiGLU as one XMXG operation.
+// The compact XMX output is [valid routed rows, n_ff]; route mapping scatters it directly
+// into the logical [n_ff, top_k, tokens] GLU tensor. Unsupported cases return false without
+// modifying the destination so the caller can execute the original graph unchanged.
+static bool ggml_sycl_mul_mat_id_swiglu_fused(ggml_backend_sycl_context & ctx,
+                                               ggml_tensor * mmid, ggml_tensor * mmid_up,
+                                               ggml_tensor * glu) try {
+    auto reject = [&](const char * reason) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU] execution fallback: %s (gate=%s up=%s)\n",
+                          reason, mmid ? mmid->name : "<null>", mmid_up ? mmid_up->name : "<merged>");
+        }
+        return false;
+    };
+    if (!ggml_sycl_moe_swiglu_xmxg_enabled()) return reject("fusion-disabled");
+    if (mmid == nullptr || glu == nullptr) return reject("missing-MUL_MAT_ID-or-GLU-node");
+    if (mmid->op != GGML_OP_MUL_MAT_ID || ggml_mul_mat_id_is_sum(mmid)) {
+        return reject("MUL_MAT_ID-sum-or-wrong-operation");
+    }
+#if defined(GGML_SYCL_XMX_AOT_SG) && GGML_SYCL_XMX_AOT_SG != 8
+    return reject("AOT-subgroup-is-not-8");
+#endif
+
+    const bool separate = mmid_up != nullptr;
+    const ggml_tensor * src0 = mmid->src[0];
+    const ggml_tensor * src0_up = separate ? mmid_up->src[0] : src0;
+    const ggml_tensor * src1 = mmid->src[1];
+    const ggml_tensor * ids  = mmid->src[2];
+    if (src0 == nullptr || src0_up == nullptr || src1 == nullptr || ids == nullptr) {
+        return reject("missing-weight-activation-or-expert-ids");
+    }
+    if (separate && (mmid_up->op != GGML_OP_MUL_MAT_ID || ggml_mul_mat_id_is_sum(mmid_up) ||
+                     mmid_up->src[1] != src1 || mmid_up->src[2] != ids ||
+                     ggml_sycl_src1_prec(mmid_up) != ggml_sycl_src1_prec(mmid))) {
+        return reject("separate-gate-up-do-not-share-input-routing-or-precision");
+    }
+    if ((src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) || src0_up->type != src0->type) {
+        return reject("weight-type-is-not-matching-Q4_K-or-Q5_K");
+    }
+    if (src1->type != GGML_TYPE_F32 || mmid->type != GGML_TYPE_F32 ||
+        (separate && mmid_up->type != GGML_TYPE_F32) || glu->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+        return reject("activation-output-or-expert-id-type-mismatch");
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src0_up) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(glu) || !ggml_is_contiguous(mmid) || (separate && !ggml_is_contiguous(mmid_up))) {
+        return reject("non-contiguous-weight-activation-or-output");
+    }
+    if (ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_split(src0_up->buffer)) {
+        return reject("split-weight-buffer-not-supported");
+    }
+    const bool output_shape_ok = separate
+        ? (mmid->ne[0] == glu->ne[0] && mmid_up->ne[0] == glu->ne[0] &&
+           mmid_up->ne[1] == mmid->ne[1] && mmid_up->ne[2] == mmid->ne[2] && mmid_up->ne[3] == mmid->ne[3])
+        : (mmid->ne[0] == 2 * glu->ne[0]);
+    if (src0->ne[3] != 1 || src0_up->ne[3] != 1 || src1->ne[3] != 1 || mmid->ne[3] != 1 || glu->ne[3] != 1 ||
+        (separate && mmid_up->ne[3] != 1) || ids->ne[2] != 1 || ids->ne[3] != 1 || src1->ne[1] <= 0 ||
+        src1->ne[0] != src0->ne[0] || src0_up->ne[0] != src0->ne[0] || src1->ne[2] <= 1 || ids->ne[1] != src1->ne[2] ||
+        mmid->ne[1] != ids->ne[0] || mmid->ne[2] != ids->ne[1] ||
+        !output_shape_ok || glu->ne[1] != mmid->ne[1] || glu->ne[2] != mmid->ne[2] ||
+        glu->ne[0] <= 0 || glu->ne[0] % 128 != 0 || src0->ne[1] != mmid->ne[0] ||
+        src0_up->ne[1] != (separate ? mmid_up->ne[0] : mmid->ne[0]) ||
+        src0->ne[2] <= 0 || src0_up->ne[2] != src0->ne[2] || ids->nb[0] != sizeof(int32_t)) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO(
+                "[SYCL][MOE-GLU] shape reject: separate=%d gate_weight=[%lld,%lld,%lld] up_weight=[%lld,%lld,%lld] "
+                "act=[%lld,%lld,%lld] ids=[%lld,%lld] gate_mmid=[%lld,%lld,%lld] glu=[%lld,%lld,%lld]\n",
+                separate ? 1 : 0,
+                (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2],
+                (long long) src0_up->ne[0], (long long) src0_up->ne[1], (long long) src0_up->ne[2],
+                (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2],
+                (long long) ids->ne[0], (long long) ids->ne[1],
+                (long long) mmid->ne[0], (long long) mmid->ne[1], (long long) mmid->ne[2],
+                (long long) glu->ne[0], (long long) glu->ne[1], (long long) glu->ne[2]);
+        }
+        return reject("tensor-shape-or-stride-constraints-not-met");
+    }
+
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32) {
+        return reject("dynamic-precision-F32-disables-XMXG");
+    }
+    if (!ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        return reject("weight-type-disabled-by-XMX-gather-type-mask");
+    }
+
+    const int64_t n_as = src0->ne[2];
+    const int64_t n_ids = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    const int64_t n_routed_rows = n_ids > 0 && n_tokens > 0 && n_tokens <= INT32_MAX / n_ids
+        ? n_ids * n_tokens : INT64_MAX;
+    const int64_t n_ff = glu->ne[0];
+    const int64_t K = src0->ne[0];
+    if (n_routed_rows <= 0 || n_routed_rows > INT32_MAX || n_as > INT32_MAX ||
+        K > INT32_MAX || K % QK_K != 0) {
+        return reject("routed-row-or-weight-K-dimension-out-of-range");
+    }
+    if (!ggml_sycl_mmid_gpu_sort_enabled()) return reject("GPU-MMID-sort-is-disabled");
+
+    const queue_ptr stream = ctx.stream();
+    if (!stream) return reject("missing-SYCL-queue");
+
+    // Allocate the compact stable route mapping and retain only the small expert offsets on host.
+    ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), (size_t) n_routed_rows);
+    if (dev_row_mapping.get() == nullptr) return reject("route-mapping-allocation-failed");
+    std::vector<int64_t> expert_counts;
+    std::vector<int64_t> expert_row_offsets;
+    if (!mmid_gpu_counting_sort_rows(ids, n_ids, n_as, n_tokens, n_routed_rows,
+                                     dev_row_mapping.get(), expert_counts, expert_row_offsets,
+                                     *stream, ctx.pool())) {
+        return reject("GPU-expert-counting-sort-failed");
+    }
+    const int64_t n_valid_rows = expert_row_offsets.back();
+    if (n_valid_rows < 0 || n_valid_rows > n_routed_rows) return reject("invalid-valid-route-row-count");
+
+    if (n_valid_rows == 0) {
+        // All route slots are skipped. The normal MUL_MAT_ID semantics produce zeros.
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->memset(glu->data, 0, ggml_nbytes(glu))));
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("SYCL MoE gate-up SwiGLU: all routes skipped; zero output\n");
+        return true;
+    }
+
+    int64_t n_active_experts = 0;
+    int64_t min_expert_rows = INT64_MAX;
+    int64_t max_expert_rows = 0;
+    for (int64_t expert = 0; expert < n_as; ++expert) {
+        const int64_t rows = expert_row_offsets[expert + 1] - expert_row_offsets[expert];
+        if (rows > 0) {
+            ++n_active_experts;
+            min_expert_rows = std::min(min_expert_rows, rows);
+            max_expert_rows = std::max(max_expert_rows, rows);
+        }
+    }
+    // The 64-row small_config is exactly the intended path for workloads at or below
+    // 64 rows/expert. Do not reject the boundary case; append_tiles<small_config>() handles
+    // partial expert tiles and pads the remaining rows in the kernel.
+    if (n_active_experts == 0) return reject("no-active-experts-after-routing");
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO(
+            "[SYCL][MOE-GLU] routing accepted: n_tokens=%lld top_k=%lld routed_rows=%lld valid_rows=%lld "
+            "active_experts=%lld rows_per_expert=[%lld,%lld] avg=%.2f\n",
+            (long long) n_tokens, (long long) n_ids, (long long) n_routed_rows, (long long) n_valid_rows,
+            (long long) n_active_experts, (long long) min_expert_rows, (long long) max_expert_rows,
+            (double) n_valid_rows / (double) n_active_experts);
+    }
+    if ((uint64_t) n_valid_rows > SIZE_MAX / (uint64_t) K / sizeof(float) ||
+        (uint64_t) n_valid_rows > SIZE_MAX / (uint64_t) n_ff / sizeof(float)) {
+        return reject("activation-or-output-scratch-size-overflow");
+    }
+    ggml_sycl_pool_alloc<float> src1_contiguous(ctx.pool(), (size_t) n_valid_rows * (size_t) K);
+    ggml_sycl_pool_alloc<float> dst_contiguous(ctx.pool(), (size_t) n_valid_rows * (size_t) n_ff);
+    if (src1_contiguous.get() == nullptr || dst_contiguous.get() == nullptr) {
+        return reject("activation-or-output-scratch-allocation-failed");
+    }
+
+    const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    if (max_work_group_size == 0) return reject("device-reports-zero-max-workgroup-size");
+    const size_t block_size = std::min((size_t) K, (size_t) max_work_group_size);
+    if (block_size == 0) return reject("activation-pack-kernel-has-zero-local-size");
+    sycl::range<3> block_dims(1, 1, block_size);
+    sycl::range<3> grid_dims(1, 1, (size_t) n_valid_rows);
+    const char * src1_original = (const char *) src1->data;
+    const int64_t ne11 = src1->ne[1];
+    const size_t nb11 = src1->nb[1];
+    const size_t nb12 = src1->nb[2];
+    stream->submit([&](sycl::handler & cgh) {
+        float * src1_compact = src1_contiguous.get();
+        const mmid_row_mapping * mapping = dev_row_mapping.get();
+        cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                         [=](sycl::nd_item<3> item) {
+            const int32_t routed_row = (int32_t) item.get_group(2);
+            const int32_t slot = mapping[routed_row].i1;
+            const int32_t token = mapping[routed_row].i2;
+            const float * src_row = (const float *)(src1_original + (size_t) token * nb12 +
+                                                    (size_t) (slot % ne11) * nb11);
+            float * dst_row = src1_compact + (size_t) routed_row * K;
+            for (int64_t k = item.get_local_id(2); k < K; k += item.get_local_range(2)) {
+                dst_row[k] = src_row[k];
+            }
+        });
+    });
+
+    if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        opt_for_reorder_id(&ctx, src0);
+        if (separate) opt_for_reorder_id(&ctx, src0_up);
+    }
+    const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const auto * src0_up_extra = static_cast<const ggml_tensor_extra_gpu *>(src0_up->extra);
+    const bool reordered = src0_extra && src0_extra->optimized_feature.reorder;
+    const bool reordered_up = src0_up_extra && src0_up_extra->optimized_feature.reorder;
+    if (separate && reordered != reordered_up) return reject("gate-up-reorder-layout-mismatch");
+    const int32_t src1_prec = ggml_sycl_src1_prec(mmid);
+    const bool fused = separate
+        ? ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
+            src0->type, reordered, src0->data, src0->nb[2], src0_up->data, src0_up->nb[2],
+            src1_contiguous.get(), src1_prec, dst_contiguous.get(), expert_row_offsets.data(),
+            n_as, n_ff, K, n_routed_rows, ctx.pool(), stream)
+        : ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(
+            src0->type, reordered, src0->data, src0->nb[2], src1_contiguous.get(),
+            src1_prec, dst_contiguous.get(), expert_row_offsets.data(),
+            n_as, n_ff, K, n_routed_rows, ctx.pool(), stream);
+    if (!fused) {
+        // The XMXG runner declines before writing dst_contiguous; let the unmodified
+        // MUL_MAT_ID + GLU graph run instead. This message is intentionally generic:
+        // the runner logs the precise XMX capability/shape reason when debug is enabled.
+        return reject("grouped-XMXG-runner-declined; see preceding XMXG diagnostics");
+    }
+
+    // Preserve zeroes for skipped (-1) route slots. Avoid the extra memset when every
+    // route is valid, which is the usual top-k inference case.
+    if (n_valid_rows != n_routed_rows) {
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->memset(glu->data, 0, ggml_nbytes(glu))));
+    }
+    const size_t total = (size_t) n_valid_rows * (size_t) n_ff;
+    const float * compact = dst_contiguous.get();
+    const mmid_row_mapping * mapping = dev_row_mapping.get();
+    char * output = (char *) glu->data;
+    const size_t out_nb0 = glu->nb[0], out_nb1 = glu->nb[1], out_nb2 = glu->nb[2];
+    stream->parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+        const size_t flat = (size_t) id[0];
+        const size_t row = flat / (size_t) n_ff;
+        const size_t col = flat - row * (size_t) n_ff;
+        const mmid_row_mapping route = mapping[row];
+        float * dst = (float *)(output + (size_t) route.i1 * out_nb1 + (size_t) route.i2 * out_nb2 + col * out_nb0);
+        *dst = compact[flat];
+    });
+
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("SYCL MoE gate-up SwiGLU: fused Q4_K/Q5_K grouped XMXG %s path active (rows=%lld, n_ff=%lld)\n",
+                      separate ? "separate gate/up" : "merged gate-up",
+                      (long long) n_valid_rows, (long long) n_ff);
+    }
+    return true;
+}
+catch (sycl::exception const & exc) {
+    std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+              << ", line:" << __LINE__ << std::endl;
+    std::exit(1);
+}
+
 static void ggml_sycl_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_scale(ctx, dst);
@@ -7256,6 +7820,39 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 
+        // Fuse both supported Qwen4exp graph layouts before ordinary per-op dispatch:
+        //   separate: MUL_MAT_ID(gate) + MUL_MAT_ID(up) -> SWIGLU
+        //   merged:   MUL_MAT_ID([gate;up]) -> VIEW/VIEW -> SWIGLU
+        // Both matchers are strict; unsupported scale/bias/LoRA or irregular graphs use
+        // the original graph unchanged.
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_moe_swiglu_xmxg_enabled()) {
+            ggml_tensor * gate_mmid = nullptr;
+            ggml_tensor * up_mmid = nullptr;
+            ggml_tensor * fused_glu = nullptr;
+            int fused_last_idx = i;
+            if (ggml_sycl_match_separate_mmid_swiglu(cgraph, i, &gate_mmid, &up_mmid,
+                                                      &fused_glu, &fused_last_idx)) {
+                if (ggml_sycl_mul_mat_id_swiglu_fused(*sycl_ctx, gate_mmid, up_mmid, fused_glu)) {
+                    if (g_ggml_sycl_debug) {
+                        GGML_LOG_INFO("[SYCL][MOE-GLU] consumed separate graph nodes %d..%d\n", i, fused_last_idx);
+                    }
+                    i = fused_last_idx;
+                    continue;
+                }
+            } else if (!ggml_sycl_mmid_is_direct_swiglu_input(cgraph, node)) {
+                // Direct MUL_MAT_ID operands belong to the separate-weight topology. Do not
+                // run the merged VIEW matcher on them: that only produces a misleading miss.
+                if (ggml_sycl_match_mmid_swiglu(cgraph, i, &fused_glu, &fused_last_idx) &&
+                    ggml_sycl_mul_mat_id_swiglu_fused(*sycl_ctx, node, nullptr, fused_glu)) {
+                    if (g_ggml_sycl_debug) {
+                        GGML_LOG_INFO("[SYCL][MOE-GLU] consumed merged graph nodes %d..%d\n", i, fused_last_idx);
+                    }
+                    i = fused_last_idx;
+                    continue;
+                }
+            }
+        }
+
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
@@ -7550,9 +8147,43 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
             default:
                 break;
             case GGML_OP_MUL_MAT_ID:
-                // The ggml_sycl_mul_mat_id() fallback path does a blocking host wait on the sycl
-                // queue after submitting a memcpy operation, but wait() can't be called on a queue
-                // that is recording to a graph.
+                // The fused MoE gate/up + SwiGLU path currently performs host-side routing
+                // metadata readback and uploads a host-built tile descriptor array. Both paths
+                // contain blocking queue waits, which are illegal while this queue is recording
+                // a SYCL command graph. Keep the fusion enabled, but execute this cgraph through
+                // the ordinary SYCL submission path instead of command-graph capture/replay.
+                if (ggml_sycl_moe_swiglu_xmxg_enabled()) {
+                    ggml_tensor * gate_mmid = nullptr;
+                    ggml_tensor * up_mmid = nullptr;
+                    ggml_tensor * fused_glu = nullptr;
+                    int fused_last_idx = i;
+                    const bool separate_candidate = ggml_sycl_match_separate_mmid_swiglu(
+                        cgraph, i, &gate_mmid, &up_mmid, &fused_glu, &fused_last_idx);
+                    const bool merged_candidate = !separate_candidate &&
+                        ggml_sycl_match_mmid_swiglu(cgraph, i, &fused_glu, &fused_last_idx);
+                    // The fused gate/up kernel is a prefill path only. For single-token
+                    // decode (src1->ne[2] == 1), ggml_sycl_mul_mat_id_swiglu_fused()
+                    // rejects the shape and the regular MMVQ decode kernel is used. Do not
+                    // disable command graphs for that graph: doing so would silently remove
+                    // graph replay from every token-generation step even though the fusion
+                    // never executes.
+                    ggml_tensor * fusion_mmid = separate_candidate ? gate_mmid : node;
+                    const ggml_tensor * fusion_activation = fusion_mmid ? fusion_mmid->src[1] : nullptr;
+                    const ggml_tensor * fusion_ids = fusion_mmid ? fusion_mmid->src[2] : nullptr;
+                    const bool multi_token_fusion = fusion_activation != nullptr && fusion_ids != nullptr &&
+                        fusion_activation->ne[2] > 1 && fusion_ids->ne[1] == fusion_activation->ne[2];
+
+                    if ((separate_candidate || merged_candidate) && multi_token_fusion) {
+                        GGML_LOG_INFO(
+                            "%s: disabling SYCL graphs for prefill SwiGLU fusion %s (tokens=%lld): "
+                            "host-side routing/descriptor synchronization\n",
+                            __func__, node->name, (long long) fusion_activation->ne[2]);
+                        return false;
+                    }
+                }
+
+                // The ordinary ggml_sycl_mul_mat_id() fallback path can also require a blocking
+                // host wait after submitting a memcpy operation.
                 if (ggml_sycl_mul_mat_id_needs_sync(node)) {
                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to host wait in %s\n", __func__,
                                    ggml_op_name(node_op));
