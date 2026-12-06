@@ -1312,6 +1312,287 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
         }
     }
 }
+// Fused gate-up projection. The combined GGUF tensor stores all gate rows followed by
+// all up rows. Each workgroup computes the gate tile, publishes it to the compact output,
+// then computes the matching up tile and overwrites the gate values with SiLU(gate) * up.
+// The compact output buffer temporarily holds only the gate tile; the up pass applies
+// SiLU(gate) * up and overwrites it. This avoids materialising the full 2*FFN projection
+// and removes the separate GLU kernel. Accumulation stays F32, matching the F32 graph output.
+template <class C, typename T, bool REORDERED, bool Q5> class swiglu_kernel;
+
+template <class C, class Name, typename T, bool REORDERED, bool Q5>
+static void launch_swiglu(sycl::queue & q, const tile_desc * tiles,
+                          const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+                          const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+                          const T * X, float * Y, int ntiles, int N, int K) {
+    constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
+    constexpr int LDA = KS + 8, LDB = KS + 8;
+    const int nb = N / BN;
+    auto props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<256>};
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
+        h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
+                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int t = (int) it.get_group(0);
+            const tile_desc tile = tiles[t];
+            const int e = tile.expert;
+            const int row_start = tile.row_start;
+            const int rows = tile.rows;
+            const T * Xe = X + (size_t) row_start * K;
+            float * Ye = Y + (size_t) row_start * N;
+            const uint8_t * w_gate = (const uint8_t *) gate_base + (size_t) e * gate_expert_stride;
+            const uint8_t * w_up   = (const uint8_t *) up_base + (size_t) e * up_expert_stride;
+            const int n0 = (int) it.get_group(1) * BN;
+            const int lid = (int) it.get_local_id(1), sgid = lid / SG;
+            const int sgm = sgid / C::SGN, sgn = sgid % C::SGN;
+            T * pa = sa.template get_multi_ptr<sycl::access::decorated::no>().get();
+            T * pb = sb.template get_multi_ptr<sycl::access::decorated::no>().get();
+            mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, TN> acc[C::MT][C::NT];
+
+            // Pass 0: gate. The Y buffer temporarily holds gate values for this tile.
+            for (int i = 0; i < C::MT; ++i)
+                for (int j = 0; j < C::NT; ++j) mx::joint_matrix_fill(sg, acc[i][j], 0.0f);
+            for (int k0 = 0; k0 < K; k0 += KS) {
+                constexpr int VA = BM * KS / 8;
+                for (int v = lid; v < VA; v += WG) {
+                    const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
+                    if (r < rows) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                    }
+                }
+                for (int v = lid; v < BN * 4; v += WG) {
+                    const int r = v >> 2, sub = v & 3, nr = n0 + r;
+                    const int64_t flat = (int64_t) nr * K + k0;
+                    const int64_t ibs = flat >> 8;
+                    const int ib32 = (int) ((flat & 255) >> 5);
+                    decode8<T, REORDERED, Q5>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int kk = 0; kk < KS; kk += 16) {
+                    mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
+                    mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
+                    for (int i = 0; i < C::MT; ++i)
+                        mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                   (sgm * C::MT * 8 + i * 8) * LDA + kk, LDA);
+                    for (int j = 0; j < C::NT; ++j)
+                        mx::joint_matrix_load(sg, bm[j], sb.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                   (sgn * C::NT * TN + j * TN) * LDB + kk, LDB);
+                    for (int i = 0; i < C::MT; ++i)
+                        for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            for (int i = 0; i < C::MT; ++i) {
+                const int r = sgm * C::MT * 8 + i * 8;
+                if (r >= rows) continue;
+                for (int j = 0; j < C::NT; ++j) {
+                    const int c = n0 + sgn * C::NT * TN + j * TN;
+                    if (r + 8 <= rows) {
+                        mx::joint_matrix_store(sg, acc[i][j],
+                            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                                Ye + (size_t) r * N + c), N, mx::layout::row_major);
+                    } else {
+                        float * st = reinterpret_cast<float *>(pa) + sgid * 8 * TN;
+                        mx::joint_matrix_store(sg, acc[i][j],
+                            sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
+                            TN, mx::layout::row_major);
+                        sycl::group_barrier(sg);
+                        const int lim = rows - r, ln = (int) sg.get_local_linear_id();
+                        for (int rr = 0; rr < lim; ++rr) Ye[(size_t) (r + rr) * N + c + ln] = st[rr * TN + ln];
+                        sycl::group_barrier(sg);
+                    }
+                }
+            }
+
+            // All gate tiles consumed by this workgroup are now visible. Each workgroup owns
+            // disjoint (routed-row, output-column) coordinates, so no cross-group barrier is needed.
+            it.barrier(sycl::access::fence_space::global_and_local);
+
+            // Pass 1: up. Reuse the accumulators and overwrite the temporary gate values in Y.
+            for (int i = 0; i < C::MT; ++i)
+                for (int j = 0; j < C::NT; ++j) mx::joint_matrix_fill(sg, acc[i][j], 0.0f);
+            for (int k0 = 0; k0 < K; k0 += KS) {
+                constexpr int VA = BM * KS / 8;
+                for (int v = lid; v < VA; v += WG) {
+                    const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
+                    if (r < rows) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                    }
+                }
+                for (int v = lid; v < BN * 4; v += WG) {
+                    const int r = v >> 2, sub = v & 3, nr = up_row_offset + n0 + r;
+                    const int64_t flat = (int64_t) nr * K + k0;
+                    const int64_t ibs = flat >> 8;
+                    const int ib32 = (int) ((flat & 255) >> 5);
+                    decode8<T, REORDERED, Q5>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                for (int kk = 0; kk < KS; kk += 16) {
+                    mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
+                    mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
+                    for (int i = 0; i < C::MT; ++i)
+                        mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                   (sgm * C::MT * 8 + i * 8) * LDA + kk, LDA);
+                    for (int j = 0; j < C::NT; ++j)
+                        mx::joint_matrix_load(sg, bm[j], sb.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                   (sgn * C::NT * TN + j * TN) * LDB + kk, LDB);
+                    for (int i = 0; i < C::MT; ++i)
+                        for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            for (int i = 0; i < C::MT; ++i) {
+                const int r = sgm * C::MT * 8 + i * 8;
+                if (r >= rows) continue;
+                for (int j = 0; j < C::NT; ++j) {
+                    const int c = n0 + sgn * C::NT * TN + j * TN;
+                    float * st = reinterpret_cast<float *>(pa) + sgid * 8 * TN;
+                    mx::joint_matrix_store(sg, acc[i][j],
+                        sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
+                        TN, mx::layout::row_major);
+                    sycl::group_barrier(sg);
+                    const int lim = sycl::min(8, rows - r), ln = (int) sg.get_local_linear_id();
+                    for (int rr = 0; rr < lim; ++rr) {
+                        const size_t compact = (size_t) (r + rr) * N + c + ln;
+                        const float gate = Ye[compact];
+                        const float up = st[rr * TN + ln];
+                        Ye[compact] = (gate / (1.0f + sycl::exp(-gate))) * up;
+                    }
+                    sycl::group_barrier(sg);
+                }
+            }
+        });
+    });
+}
+
+template <class C, typename T, bool Q5>
+static void launch_layout_swiglu(sycl::queue & q, const tile_desc * tiles,
+                                 const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+                                 const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+                                 const T * X, float * Y, int ntiles, int N, int K, bool reordered) {
+    if (reordered) {
+        launch_swiglu<C, swiglu_kernel<C, T, true, Q5>, T, true, Q5>(
+            q, tiles, gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K);
+    } else {
+        launch_swiglu<C, swiglu_kernel<C, T, false, Q5>, T, false, Q5>(
+            q, tiles, gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K);
+    }
+}
+
+// Grouped runner for fused gate-up/SwiGLU. M is the compact FFN width; gate and up
+// may share one [gate; up] expert tensor or come from separate expert tensors.
+template <typename T>
+static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
+                               const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+                               const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+                               const float * src1, float * dst,
+                               const int64_t * expert_row_offsets, int64_t n_as,
+                               int64_t M, int64_t K, int64_t valid_rows,
+                               ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    const uint64_t elements64 = (uint64_t) valid_rows * (uint64_t) K;
+    if (elements64 > SIZE_MAX / sizeof(T)) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: packed activation size overflow\n");
+        return false;
+    }
+    const size_t elements = (size_t) elements64;
+    ggml_sycl_pool_alloc<T> packed_x(pool, elements);
+    if (packed_x.get() == nullptr) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: packed activation allocation failed\n");
+        return false;
+    }
+
+    sycl::queue & q = *stream;
+    T * packed = packed_x.get();
+
+    std::vector<tile_desc> small_tiles;
+    std::vector<tile_desc> large_tiles;
+    int64_t e = 0;
+    while (e < n_as) {
+        group gp{};
+        while (e < n_as && gp.n < MAX_EXPERTS) {
+            const int64_t first = expert_row_offsets[e];
+            const int64_t last  = expert_row_offsets[e + 1];
+            if (last > first) {
+                gp.expert[gp.n] = (int32_t) e;
+                gp.off[gp.n] = (int32_t) first;
+                gp.off[gp.n + 1] = (int32_t) last;
+                ++gp.n;
+            }
+            ++e;
+        }
+        if (gp.n == 0) continue;
+        const int64_t avg_rows = ((int64_t) gp.off[gp.n] - gp.off[0]) / gp.n;
+        if (avg_rows < 96) append_tiles<small_config>(gp, small_tiles);
+        else                append_tiles<large_config>(gp, large_tiles);
+    }
+
+    const size_t n_small_tiles = small_tiles.size();
+    const size_t n_large_tiles = large_tiles.size();
+    if (n_small_tiles + n_large_tiles == 0) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] no tile descriptors generated\n");
+        return true;
+    }
+    if (n_small_tiles > (size_t) INT_MAX || n_large_tiles > (size_t) INT_MAX) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: tile count exceeds INT_MAX\n");
+        return false;
+    }
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] tile plan: small=%zu (BM=64) large=%zu (BM=128) columns=%lld\n",
+                      n_small_tiles, n_large_tiles, (long long) M);
+    }
+
+    std::vector<tile_desc> tiles;
+    tiles.reserve(n_small_tiles + n_large_tiles);
+    tiles.insert(tiles.end(), small_tiles.begin(), small_tiles.end());
+    tiles.insert(tiles.end(), large_tiles.begin(), large_tiles.end());
+    ggml_sycl_pool_alloc<tile_desc> tiles_dev(pool, tiles.size());
+    if (tiles_dev.get() == nullptr) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: tile descriptor allocation failed\n");
+        return false;
+    }
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
+
+    // All conditions that can decline the fused path have been checked. From here on,
+    // the queued pack/GEMM kernels complete the fast path and their pool allocations
+    // remain ordered on this stream.
+    q.parallel_for(sycl::range<1>(elements), [=](sycl::id<1> id) {
+        const size_t i = (size_t) id[0];
+        packed[i] = (T) src1[i];
+    });
+
+    const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    if (n_small_tiles != 0) {
+        if (q5) launch_layout_swiglu<small_config, T, true>(q, tiles_dev.get(),
+            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+            packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered);
+        else    launch_layout_swiglu<small_config, T, false>(q, tiles_dev.get(),
+            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+            packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered);
+    }
+    if (n_large_tiles != 0) {
+        const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
+        if (q5) launch_layout_swiglu<large_config, T, true>(q, large_begin,
+            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+            packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered);
+        else    launch_layout_swiglu<large_config, T, false>(q, large_begin,
+            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+            packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered);
+    }
+    return true;
+}
+
 template <typename T, bool SUMMED>
 static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                         const float * src1, float * dst, const int64_t * expert_row_offsets,
@@ -1484,6 +1765,185 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const v
     return fg_xmxg::run_grouped<bf16, false>(src0_type, reordered, src0_base, expert_stride,
                                       src1, dst, expert_row_offsets, n_as, M, K,
                                       valid_rows, blocks, pool, stream, nullptr, nullptr, 0, 0, nullptr);
+#endif
+}
+
+// Fused gate-up/SwiGLU variant for a merged expert tensor with [gate rows][up rows].
+// M is the output FFN width (half of src0->ne[1]); src0 stores 2*M rows.
+bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, const void * src0_base,
+                                             size_t expert_stride, const float * src1, int32_t src1_prec,
+                                             float * dst, const int64_t * expert_row_offsets,
+                                             int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
+                                             ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (!fg_xmxg::enabled()) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: grouped XMXG feature is disabled\n");
+        return false;
+    }
+    if (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: unsupported weight type\n");
+        return false;
+    }
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: precision or XMX gather-type mask\n");
+        return false;
+    }
+    if (src0_base == nullptr || src1 == nullptr || dst == nullptr || expert_row_offsets == nullptr ||
+        n_as <= 0 || n_as > INT32_MAX || M <= 0 || K <= 0 || M % 128 != 0 || K % QK_K != 0 ||
+        M > INT32_MAX / 2 || K > INT32_MAX || total_rows <= 0 || total_rows > INT32_MAX ||
+        expert_stride == 0 || !stream) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: invalid arguments/shape (M=%lld K=%lld rows=%lld experts=%lld stride=%zu)\n",
+                          (long long) M, (long long) K, (long long) total_rows, (long long) n_as, expert_stride);
+        }
+        return false;
+    }
+#if defined(GGML_SYCL_XMX_AOT_SG) && GGML_SYCL_XMX_AOT_SG != 8
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: fused gate-up kernel requires subgroup 8; AOT subgroup=%d\n",
+                      GGML_SYCL_XMX_AOT_SG);
+    }
+    return false;
+#else
+    const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
+    if (combo != 4 && combo != 7) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: no supported F16/BF16 XMX combination (combo=%d, src1_prec=%d)\n",
+                          combo, src1_prec);
+        }
+        return false;
+    }
+
+    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+    if (expert_stride % block_bytes != 0 || expert_stride / block_bytes > INT32_MAX) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: expert stride is not quant-block aligned\n");
+        return false;
+    }
+    const int blocks = (int) (expert_stride / block_bytes);
+    const uint64_t expected_blocks = 2ull * (uint64_t) M * (uint64_t) (K / QK_K);
+    if ((uint64_t) blocks != expected_blocks) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: expert weight block count mismatch (got=%d expected=%llu)\n",
+                          blocks, (unsigned long long) expected_blocks);
+        }
+        return false;
+    }
+    if (expert_row_offsets[0] != 0) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: first expert row offset is not zero\n");
+        return false;
+    }
+    int64_t n_active = 0;
+    for (int64_t e = 0; e < n_as; ++e) {
+        if (expert_row_offsets[e + 1] < expert_row_offsets[e]) {
+            if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: expert offsets are not monotonic at expert=%lld\n", (long long) e);
+            return false;
+        }
+        n_active += expert_row_offsets[e + 1] > expert_row_offsets[e];
+        if (expert_row_offsets[e + 1] > INT32_MAX) {
+            if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: expert row offset exceeds INT32_MAX at expert=%lld\n", (long long) e);
+            return false;
+        }
+    }
+    const int64_t valid_rows = expert_row_offsets[n_as];
+    if (n_active == 0 || valid_rows <= 0 || valid_rows > total_rows) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject invalid route counts: active=%lld valid_rows=%lld total_rows=%lld\n",
+                          (long long) n_active, (long long) valid_rows, (long long) total_rows);
+        }
+        return false;
+    }
+    // Exactly 64 rows/expert belongs to small_config (BM=64); partial expert tiles are padded.
+    // Do not reject the boundary case using the old strict >64 rows/expert guard.
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] accepted: type=%s combo=%s M=%lld K=%lld experts=%lld rows=%lld avg_rows=%.2f subgroup=8\n",
+                      src0_type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", fg_combo_name(combo).c_str(),
+                      (long long) M, (long long) K, (long long) n_active, (long long) valid_rows,
+                      (double) valid_rows / (double) n_active);
+    }
+
+    if (combo == 4) {
+        return fg_xmxg::run_grouped_swiglu<sycl::half>(src0_type, reordered,
+            src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+    }
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    return fg_xmxg::run_grouped_swiglu<bf16>(src0_type, reordered,
+        src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
+        src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+#endif
+}
+
+// Fused gate-up/SwiGLU for models that store gate and up as separate expert tensors.
+// Both matrices use the same sorted routing and packed activation rows; each workgroup
+// computes gate first, then up, and overwrites the temporary gate output with SiLU(gate)*up.
+bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
+        ggml_type src0_type, bool reordered,
+        const void * gate_base, size_t gate_expert_stride,
+        const void * up_base, size_t up_expert_stride,
+        const float * src1, int32_t src1_prec, float * dst,
+        const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
+        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: feature/type/precision disabled\n");
+        return false;
+    }
+    if (gate_base == nullptr || up_base == nullptr || src1 == nullptr || dst == nullptr ||
+        expert_row_offsets == nullptr || n_as <= 0 || n_as > INT32_MAX || M <= 0 || K <= 0 ||
+        M % 128 != 0 || K % QK_K != 0 || M > INT32_MAX || K > INT32_MAX ||
+        total_rows <= 0 || total_rows > INT32_MAX || gate_expert_stride == 0 ||
+        up_expert_stride == 0 || !stream) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: invalid arguments/shape\n");
+        return false;
+    }
+#if defined(GGML_SYCL_XMX_AOT_SG) && GGML_SYCL_XMX_AOT_SG != 8
+    if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: AOT subgroup is not 8\n");
+    return false;
+#else
+    const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
+    if (combo != 4 && combo != 7) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: unsupported XMX combo=%d\n", combo);
+        return false;
+    }
+    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+    if (gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
+        gate_expert_stride / block_bytes > INT32_MAX || up_expert_stride / block_bytes > INT32_MAX) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: expert stride is not quant-block aligned\n");
+        return false;
+    }
+    const int gate_blocks = (int) (gate_expert_stride / block_bytes);
+    const int up_blocks = (int) (up_expert_stride / block_bytes);
+    const uint64_t expected_blocks = (uint64_t) M * (uint64_t) (K / QK_K);
+    if ((uint64_t) gate_blocks != expected_blocks || (uint64_t) up_blocks != expected_blocks) {
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: block count gate=%d up=%d expected=%llu\n",
+                          gate_blocks, up_blocks, (unsigned long long) expected_blocks);
+        }
+        return false;
+    }
+    if (expert_row_offsets[0] != 0) return false;
+    int64_t n_active = 0;
+    for (int64_t e = 0; e < n_as; ++e) {
+        if (expert_row_offsets[e + 1] < expert_row_offsets[e] || expert_row_offsets[e + 1] > INT32_MAX) return false;
+        n_active += expert_row_offsets[e + 1] > expert_row_offsets[e];
+    }
+    const int64_t valid_rows = expert_row_offsets[n_as];
+    if (n_active == 0 || valid_rows <= 0 || valid_rows > total_rows) return false;
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate accepted: type=%s combo=%s M=%lld K=%lld experts=%lld rows=%lld\n",
+                      src0_type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", fg_combo_name(combo).c_str(),
+                      (long long) M, (long long) K, (long long) n_active, (long long) valid_rows);
+    }
+    if (combo == 4) {
+        return fg_xmxg::run_grouped_swiglu<sycl::half>(src0_type, reordered,
+            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+    }
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    return fg_xmxg::run_grouped_swiglu<bf16>(src0_type, reordered,
+        gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+        src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
 #endif
 }
 
