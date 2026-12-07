@@ -4,13 +4,17 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <tuple>
 #include <type_traits>
 #include <mutex>
 #include <set>
 #include <unordered_map>
+#include <vector>
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 
@@ -1318,20 +1322,25 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
 // The compact output buffer temporarily holds only the gate tile; the up pass applies
 // SiLU(gate) * up and overwrites it. This avoids materialising the full 2*FFN projection
 // and removes the separate GLU kernel. Accumulation stays F32, matching the F32 graph output.
-template <class C, typename T, bool REORDERED, bool Q5> class swiglu_kernel;
+template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT> class swiglu_kernel;
+template <class C, typename T, bool REORDERED, bool Q5> class swiglu_device_offsets_kernel;
 
-template <class C, class Name, typename T, bool REORDERED, bool Q5>
-static void launch_swiglu(sycl::queue & q, const tile_desc * tiles,
-                          const void * gate_base, size_t gate_expert_stride, int gate_blocks,
-                          const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
-                          const T * X, float * Y, int ntiles, int N, int K) {
+template <class C, class Name, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT>
+static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
+                                 const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+                                 const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+                                 const T * X, float * Y, int ntiles, int N, int K,
+                                 const sycl::event * dependency = nullptr,
+                                 const mmid_row_mapping * row_mapping = nullptr, int64_t src1_ne1 = 0) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<256>};
-    q.submit([&](sycl::handler & h) {
+    return q.submit([&](sycl::handler & h) {
+        if (dependency != nullptr) h.depends_on(*dependency);
         sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
+        sycl::local_accessor<int32_t, 1> src_rows(BM, h);
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1340,13 +1349,31 @@ static void launch_swiglu(sycl::queue & q, const tile_desc * tiles,
             const int e = tile.expert;
             const int row_start = tile.row_start;
             const int rows = tile.rows;
-            const T * Xe = X + (size_t) row_start * K;
+            // In mapped-input mode X is indexed by original token/slot rows, not by
+            // the compact routed-row position. Avoid forming an out-of-range pointer
+            // into that smaller allocation.
+            const T * Xe = nullptr;
+            if constexpr (!MAPPED_INPUT) Xe = X + (size_t) row_start * K;
             float * Ye = Y + (size_t) row_start * N;
             const uint8_t * w_gate = (const uint8_t *) gate_base + (size_t) e * gate_expert_stride;
             const uint8_t * w_up   = (const uint8_t *) up_base + (size_t) e * up_expert_stride;
             const int n0 = (int) it.get_group(1) * BN;
             const int lid = (int) it.get_local_id(1), sgid = lid / SG;
             const int sgm = sgid / C::SGN, sgn = sgid % C::SGN;
+            if constexpr (MAPPED_INPUT) {
+                // The sorted expert row maps back to a source activation row. Load this
+                // small row-index table once per tile and reuse it for both gate and up.
+                for (int r = lid; r < BM; r += WG) {
+                    if (r < rows) {
+                        const mmid_row_mapping route = row_mapping[row_start + r];
+                        const int32_t slot = route.i1 % (int32_t) src1_ne1;
+                        src_rows[r] = route.i2 * (int32_t) src1_ne1 + slot;
+                    } else {
+                        src_rows[r] = 0;
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
             T * pa = sa.template get_multi_ptr<sycl::access::decorated::no>().get();
             T * pb = sb.template get_multi_ptr<sycl::access::decorated::no>().get();
             mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, TN> acc[C::MT][C::NT];
@@ -1359,8 +1386,14 @@ static void launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                 for (int v = lid; v < VA; v += WG) {
                     const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
                     if (r < rows) {
+                        if constexpr (MAPPED_INPUT) {
+                            const T * Xr = X + (size_t) src_rows[r] * K;
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xr[k0 + c + j];
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                        }
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
@@ -1422,8 +1455,14 @@ static void launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                 for (int v = lid; v < VA; v += WG) {
                     const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
                     if (r < rows) {
+                        if constexpr (MAPPED_INPUT) {
+                            const T * Xr = X + (size_t) src_rows[r] * K;
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xr[k0 + c + j];
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                        }
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
@@ -1475,20 +1514,221 @@ static void launch_swiglu(sycl::queue & q, const tile_desc * tiles,
     });
 }
 
+template <class C, class Name, typename T, bool REORDERED, bool Q5>
+static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
+                          const int32_t * expert_offsets_device, const int32_t * expert_tile_prefix_device,
+                          int n_as, int tile_capacity,
+                          const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+                          const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+                          const T * X, float * Y, int N, int K,
+                          const sycl::event & dependency, const sycl::event & tile_prefix_ready) {
+    constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
+    constexpr int LDA = KS + 8, LDB = KS + 8;
+    const int nb = N / BN;
+    auto props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<256>};
+    return q.submit([&](sycl::handler & h) {
+        h.depends_on(dependency);
+        h.depends_on(tile_prefix_ready);
+        sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
+        h.parallel_for<Name>(sycl::nd_range<2>({(size_t) tile_capacity, (size_t) nb * WG}, {1, (size_t) WG}), props,
+                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int tile_id = (int) it.get_group(0);
+            const int ntiles = expert_tile_prefix_device[n_as];
+            if (ntiles < 0 || tile_id >= ntiles) return;
+
+            // Resolve this workgroup's compact row tile from the device prefix. Unlike the
+            // first async-offset implementation, each row tile is an independent workgroup;
+            // no workgroup serially walks an expert's full routed-row range.
+            int lo = 0, hi = n_as;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo + 1) / 2;
+                if (expert_tile_prefix_device[mid] <= tile_id) lo = mid;
+                else hi = mid - 1;
+            }
+            const int e = lo;
+            const int first = expert_offsets_device[e];
+            const int last = expert_offsets_device[e + 1];
+            const int row_start = first + (tile_id - expert_tile_prefix_device[e]) * BM;
+            if (row_start >= last) return;
+            const int rows = sycl::min(BM, last - row_start);
+            const T * Xe = X + (size_t) row_start * K;
+            float * Ye = Y + (size_t) row_start * N;
+            const uint8_t * w_gate = (const uint8_t *) gate_base + (size_t) e * gate_expert_stride;
+            const uint8_t * w_up   = (const uint8_t *) up_base + (size_t) e * up_expert_stride;
+            const int n0 = (int) it.get_group(1) * BN;
+            const int lid = (int) it.get_local_id(1), sgid = lid / SG;
+            const int sgm = sgid / C::SGN, sgn = sgid % C::SGN;
+            T * pa = sa.template get_multi_ptr<sycl::access::decorated::no>().get();
+            T * pb = sb.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+            mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, TN> acc[C::MT][C::NT];
+
+                // Pass 0: gate. The Y buffer temporarily holds gate values for this tile.
+                for (int i = 0; i < C::MT; ++i)
+                    for (int j = 0; j < C::NT; ++j) mx::joint_matrix_fill(sg, acc[i][j], 0.0f);
+                for (int k0 = 0; k0 < K; k0 += KS) {
+                    constexpr int VA = BM * KS / 8;
+                    for (int v = lid; v < VA; v += WG) {
+                        const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
+                        if (r < rows) {
+    #pragma unroll
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                        } else {
+    #pragma unroll
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                        }
+                    }
+                    for (int v = lid; v < BN * 4; v += WG) {
+                        const int r = v >> 2, sub = v & 3, nr = n0 + r;
+                        const int64_t flat = (int64_t) nr * K + k0;
+                        const int64_t ibs = flat >> 8;
+                        const int ib32 = (int) ((flat & 255) >> 5);
+                        decode8<T, REORDERED, Q5>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int kk = 0; kk < KS; kk += 16) {
+                        mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
+                        mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
+                        for (int i = 0; i < C::MT; ++i)
+                            mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                       (sgm * C::MT * 8 + i * 8) * LDA + kk, LDA);
+                        for (int j = 0; j < C::NT; ++j)
+                            mx::joint_matrix_load(sg, bm[j], sb.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                       (sgn * C::NT * TN + j * TN) * LDB + kk, LDB);
+                        for (int i = 0; i < C::MT; ++i)
+                            for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+                for (int i = 0; i < C::MT; ++i) {
+                    const int r = sgm * C::MT * 8 + i * 8;
+                    if (r >= rows) continue;
+                    for (int j = 0; j < C::NT; ++j) {
+                        const int c = n0 + sgn * C::NT * TN + j * TN;
+                        if (r + 8 <= rows) {
+                            mx::joint_matrix_store(sg, acc[i][j],
+                                sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                                    Ye + (size_t) r * N + c), N, mx::layout::row_major);
+                        } else {
+                            float * st = reinterpret_cast<float *>(pa) + sgid * 8 * TN;
+                            mx::joint_matrix_store(sg, acc[i][j],
+                                sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
+                                TN, mx::layout::row_major);
+                            sycl::group_barrier(sg);
+                            const int lim = rows - r, ln = (int) sg.get_local_linear_id();
+                            for (int rr = 0; rr < lim; ++rr) Ye[(size_t) (r + rr) * N + c + ln] = st[rr * TN + ln];
+                            sycl::group_barrier(sg);
+                        }
+                    }
+                }
+
+                // All gate tiles consumed by this workgroup are now visible. Each workgroup owns
+                // disjoint (routed-row, output-column) coordinates, so no cross-group barrier is needed.
+                it.barrier(sycl::access::fence_space::global_and_local);
+
+                // Pass 1: up. Reuse the accumulators and overwrite the temporary gate values in Y.
+                for (int i = 0; i < C::MT; ++i)
+                    for (int j = 0; j < C::NT; ++j) mx::joint_matrix_fill(sg, acc[i][j], 0.0f);
+                for (int k0 = 0; k0 < K; k0 += KS) {
+                    constexpr int VA = BM * KS / 8;
+                    for (int v = lid; v < VA; v += WG) {
+                        const int r = v / (KS / 8), c = (v % (KS / 8)) * 8;
+                        if (r < rows) {
+    #pragma unroll
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = Xe[(size_t) r * K + k0 + c + j];
+                        } else {
+    #pragma unroll
+                            for (int j = 0; j < 8; ++j) pa[(size_t) r * LDA + c + j] = (T) 0.0f;
+                        }
+                    }
+                    for (int v = lid; v < BN * 4; v += WG) {
+                        const int r = v >> 2, sub = v & 3, nr = up_row_offset + n0 + r;
+                        const int64_t flat = (int64_t) nr * K + k0;
+                        const int64_t ibs = flat >> 8;
+                        const int ib32 = (int) ((flat & 255) >> 5);
+                        decode8<T, REORDERED, Q5>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int kk = 0; kk < KS; kk += 16) {
+                        mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
+                        mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
+                        for (int i = 0; i < C::MT; ++i)
+                            mx::joint_matrix_load(sg, am[i], sa.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                       (sgm * C::MT * 8 + i * 8) * LDA + kk, LDA);
+                        for (int j = 0; j < C::NT; ++j)
+                            mx::joint_matrix_load(sg, bm[j], sb.template get_multi_ptr<sycl::access::decorated::no>() +
+                                                       (sgn * C::NT * TN + j * TN) * LDB + kk, LDB);
+                        for (int i = 0; i < C::MT; ++i)
+                            for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+                for (int i = 0; i < C::MT; ++i) {
+                    const int r = sgm * C::MT * 8 + i * 8;
+                    if (r >= rows) continue;
+                    for (int j = 0; j < C::NT; ++j) {
+                        const int c = n0 + sgn * C::NT * TN + j * TN;
+                        float * st = reinterpret_cast<float *>(pa) + sgid * 8 * TN;
+                        mx::joint_matrix_store(sg, acc[i][j],
+                            sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
+                            TN, mx::layout::row_major);
+                        sycl::group_barrier(sg);
+                        const int lim = sycl::min(8, rows - r), ln = (int) sg.get_local_linear_id();
+                        for (int rr = 0; rr < lim; ++rr) {
+                            const size_t compact = (size_t) (r + rr) * N + c + ln;
+                            const float gate = Ye[compact];
+                            const float up = st[rr * TN + ln];
+                            Ye[compact] = (gate / (1.0f + sycl::exp(-gate))) * up;
+                        }
+                        sycl::group_barrier(sg);
+                    }
+                }
+            it.barrier(sycl::access::fence_space::global_and_local);
+        });
+    });
+}
+
 template <class C, typename T, bool Q5>
-static void launch_layout_swiglu(sycl::queue & q, const tile_desc * tiles,
-                                 const void * gate_base, size_t gate_expert_stride, int gate_blocks,
-                                 const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
-                                 const T * X, float * Y, int ntiles, int N, int K, bool reordered) {
+static sycl::event launch_layout_swiglu_device_offsets(
+        sycl::queue & q, const int32_t * expert_offsets_device, const int32_t * expert_tile_prefix_device,
+        int n_as, int tile_capacity,
+        const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+        const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+        const T * X, float * Y, int N, int K, bool reordered,
+        const sycl::event & dependency, const sycl::event & tile_prefix_ready) {
     if (reordered) {
-        launch_swiglu<C, swiglu_kernel<C, T, true, Q5>, T, true, Q5>(
-            q, tiles, gate_base, gate_expert_stride, gate_blocks,
-            up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K);
-    } else {
-        launch_swiglu<C, swiglu_kernel<C, T, false, Q5>, T, false, Q5>(
-            q, tiles, gate_base, gate_expert_stride, gate_blocks,
-            up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K);
+        return launch_swiglu_device_offsets<C, swiglu_device_offsets_kernel<C, T, true, Q5>, T, true, Q5>(
+            q, expert_offsets_device, expert_tile_prefix_device, n_as, tile_capacity,
+            gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, N, K, dependency, tile_prefix_ready);
     }
+    return launch_swiglu_device_offsets<C, swiglu_device_offsets_kernel<C, T, false, Q5>, T, false, Q5>(
+        q, expert_offsets_device, expert_tile_prefix_device, n_as, tile_capacity,
+        gate_base, gate_expert_stride, gate_blocks,
+        up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, N, K, dependency, tile_prefix_ready);
+}
+
+template <class C, typename T, bool Q5, bool MAPPED_INPUT = false>
+static sycl::event launch_layout_swiglu(sycl::queue & q, const tile_desc * tiles,
+                                        const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+                                        const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
+                                        const T * X, float * Y, int ntiles, int N, int K, bool reordered,
+                                        const sycl::event * dependency = nullptr,
+                                        const mmid_row_mapping * row_mapping = nullptr, int64_t src1_ne1 = 0) {
+    if (reordered) {
+        return launch_swiglu<C, swiglu_kernel<C, T, true, Q5, MAPPED_INPUT>,
+                             T, true, Q5, MAPPED_INPUT>(
+            q, tiles, gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K, dependency,
+            row_mapping, src1_ne1);
+    }
+    return launch_swiglu<C, swiglu_kernel<C, T, false, Q5, MAPPED_INPUT>,
+                         T, false, Q5, MAPPED_INPUT>(
+        q, tiles, gate_base, gate_expert_stride, gate_blocks,
+        up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K, dependency,
+        row_mapping, src1_ne1);
 }
 
 // Grouped runner for fused gate-up/SwiGLU. M is the compact FFN width; gate and up
@@ -1500,13 +1740,27 @@ static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
                                const float * src1, float * dst,
                                const int64_t * expert_row_offsets, int64_t n_as,
                                int64_t M, int64_t K, int64_t valid_rows,
-                               ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    const uint64_t elements64 = (uint64_t) valid_rows * (uint64_t) K;
-    if (elements64 > SIZE_MAX / sizeof(T)) {
-        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: packed activation size overflow\n");
+                               ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                               bool wait_for_completion = false,
+                               const mmid_row_mapping * row_mapping = nullptr,
+                               int64_t src1_ne1 = 0, int64_t src1_ne2 = 0) {
+    const bool mapped_input = row_mapping != nullptr;
+    uint64_t input_rows64 = (uint64_t) valid_rows;
+    if (mapped_input) {
+        if (src1_ne1 <= 0 || src1_ne2 <= 0 ||
+            (uint64_t) src1_ne1 > UINT64_MAX / (uint64_t) src1_ne2) {
+            if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: invalid mapped activation shape\n");
+            return false;
+        }
+        input_rows64 = (uint64_t) src1_ne1 * (uint64_t) src1_ne2;
+        if (input_rows64 > (uint64_t) INT32_MAX) return false;
+    }
+    if (input_rows64 > UINT64_MAX / (uint64_t) K ||
+        input_rows64 * (uint64_t) K > SIZE_MAX / sizeof(T)) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: activation conversion size overflow\n");
         return false;
     }
-    const size_t elements = (size_t) elements64;
+    const size_t elements = (size_t) (input_rows64 * (uint64_t) K);
     ggml_sycl_pool_alloc<T> packed_x(pool, elements);
     if (packed_x.get() == nullptr) {
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: packed activation allocation failed\n");
@@ -1515,6 +1769,11 @@ static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
 
     sycl::queue & q = *stream;
     T * packed = packed_x.get();
+    if (g_ggml_sycl_debug && mapped_input) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] activation reuse: source_rows=%llu routed_rows=%lld reuse_factor=%.2f\n",
+                      (unsigned long long) input_rows64, (long long) valid_rows,
+                      (double) valid_rows / (double) input_rows64);
+    }
 
     std::vector<tile_desc> small_tiles;
     std::vector<tile_desc> large_tiles;
@@ -1564,31 +1823,518 @@ static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
     }
     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
 
-    // All conditions that can decline the fused path have been checked. From here on,
-    // the queued pack/GEMM kernels complete the fast path and their pool allocations
-    // remain ordered on this stream.
-    q.parallel_for(sycl::range<1>(elements), [=](sycl::id<1> id) {
+    // Convert each original activation row once. In mapped mode the XMX workgroup
+    // resolves its expert-sorted rows through row_mapping, avoiding an expanded
+    // [valid routed rows, K] activation buffer. The null-map mode preserves the old
+    // compact-row path for A/B comparison.
+    const sycl::event activation_ready = q.parallel_for(sycl::range<1>(elements), [=](sycl::id<1> id) {
         const size_t i = (size_t) id[0];
         packed[i] = (T) src1[i];
     });
 
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
     if (n_small_tiles != 0) {
-        if (q5) launch_layout_swiglu<small_config, T, true>(q, tiles_dev.get(),
-            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
-            packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered);
-        else    launch_layout_swiglu<small_config, T, false>(q, tiles_dev.get(),
-            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
-            packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered);
+        if (mapped_input) {
+            if (q5) launch_layout_swiglu<small_config, T, true, true>(q, tiles_dev.get(),
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &activation_ready, row_mapping, src1_ne1);
+            else    launch_layout_swiglu<small_config, T, false, true>(q, tiles_dev.get(),
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &activation_ready, row_mapping, src1_ne1);
+        } else {
+            if (q5) launch_layout_swiglu<small_config, T, true, false>(q, tiles_dev.get(),
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &activation_ready);
+            else    launch_layout_swiglu<small_config, T, false, false>(q, tiles_dev.get(),
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &activation_ready);
+        }
     }
     if (n_large_tiles != 0) {
         const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
-        if (q5) launch_layout_swiglu<large_config, T, true>(q, large_begin,
-            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
-            packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered);
-        else    launch_layout_swiglu<large_config, T, false>(q, large_begin,
-            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
-            packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered);
+        if (mapped_input) {
+            if (q5) launch_layout_swiglu<large_config, T, true, true>(q, large_begin,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &activation_ready, row_mapping, src1_ne1);
+            else    launch_layout_swiglu<large_config, T, false, true>(q, large_begin,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &activation_ready, row_mapping, src1_ne1);
+        } else {
+            if (q5) launch_layout_swiglu<large_config, T, true, false>(q, large_begin,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &activation_ready);
+            else    launch_layout_swiglu<large_config, T, false, false>(q, large_begin,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &activation_ready);
+        }
+    }
+    // Validation callers may request completion before this function releases its
+    // pool-backed packed-input and tile-descriptor buffers.
+    if (wait_for_completion) q.wait_and_throw();
+    return true;
+}
+
+// Optional CPU-reference check for the direct async F32 -> XMX-input gather.
+// This validates the new data movement independently of the shared XMX GEMM kernel.
+static bool fg_async_io_validation_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_IO");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_IO: %d (activation-pack validation)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+template <typename T>
+static bool validate_async_activation_pack(
+        const char * src1_original, size_t src1_nb1, size_t src1_nb2, int64_t src1_ne1, int64_t src1_ne2,
+        int64_t n_route_slots, const mmid_row_mapping * row_mapping, const T * packed,
+        size_t valid_rows, int64_t K, sycl::queue & q) {
+    if (src1_original == nullptr || row_mapping == nullptr || packed == nullptr ||
+        src1_nb1 == 0 || src1_nb2 == 0 || src1_ne1 <= 0 || src1_ne2 <= 0 || n_route_slots <= 0 || valid_rows == 0 || K <= 0 ||
+        valid_rows > SIZE_MAX / sizeof(mmid_row_mapping) ||
+        valid_rows > SIZE_MAX / (size_t) K ||
+        (size_t) K > SIZE_MAX / sizeof(float)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid activation-pack validation arguments\n");
+        return false;
+    }
+
+    std::vector<mmid_row_mapping> mapping_host(valid_rows);
+    q.memcpy(mapping_host.data(), row_mapping, valid_rows * sizeof(mmid_row_mapping)).wait();
+
+    int32_t max_token = -1;
+    for (size_t row = 0; row < valid_rows; ++row) {
+        const int32_t slot = mapping_host[row].i1;
+        const int32_t token = mapping_host[row].i2;
+        // i1 is the original route slot, not necessarily an index into src1's ne[1]
+        // dimension. The gather kernel deliberately applies slot % src1_ne1 because
+        // src1 may broadcast/reuse a smaller slot dimension (commonly ne[1] == 1).
+        if (slot < 0 || slot >= n_route_slots || token < 0 || token >= src1_ne2) {
+            GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid source mapping at row=%zu: slot=%d token=%d route_slots=%lld\n",
+                          row, slot, token, (long long) n_route_slots);
+            return false;
+        }
+        max_token = std::max(max_token, token);
+    }
+
+    const size_t k_bytes = (size_t) K * sizeof(float);
+    if (src1_nb1 < k_bytes) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] activation source slot stride is smaller than K bytes\n");
+        return false;
+    }
+    const size_t last_token = (size_t) max_token;
+    const size_t last_slot = (size_t) (src1_ne1 - 1);
+    if (last_token > (SIZE_MAX - k_bytes) / src1_nb2 ||
+        last_slot > (SIZE_MAX - last_token * src1_nb2 - k_bytes) / src1_nb1) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] activation source span overflow\n");
+        return false;
+    }
+    const size_t source_bytes = last_token * src1_nb2 + last_slot * src1_nb1 + k_bytes;
+    const size_t packed_elements = valid_rows * (size_t) K;
+    if (packed_elements > SIZE_MAX / sizeof(T)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] packed activation readback size overflow\n");
+        return false;
+    }
+
+    std::vector<uint8_t> source_host(source_bytes);
+    std::vector<T> packed_host(packed_elements);
+    q.memcpy(source_host.data(), src1_original, source_bytes).wait();
+    q.memcpy(packed_host.data(), packed, packed_elements * sizeof(T)).wait();
+
+    for (size_t row = 0; row < valid_rows; ++row) {
+        const size_t route_slot = (size_t) mapping_host[row].i1;
+        const size_t source_slot = route_slot % (size_t) src1_ne1;
+        const size_t token = (size_t) mapping_host[row].i2;
+        const uint8_t * src_row = source_host.data() + token * src1_nb2 + source_slot * src1_nb1;
+        for (int64_t k = 0; k < K; ++k) {
+            float source_value;
+            std::memcpy(&source_value, src_row + (size_t) k * sizeof(float), sizeof(float));
+            // Use GGML's explicit round-to-nearest-even conversion routines for the CPU
+            // reference. A host-side sycl::half/bfloat16 cast may use different rounding
+            // semantics from the device conversion on some oneAPI builds.
+            uint16_t expected_bits = 0;
+            if constexpr (std::is_same_v<T, sycl::half>) {
+                expected_bits = ggml_fp32_to_fp16(source_value);
+            } else if constexpr (std::is_same_v<T, sycl::ext::oneapi::bfloat16>) {
+                expected_bits = ggml_fp32_to_bf16(source_value).bits;
+            } else {
+                static_assert(std::is_same_v<T, sycl::half> ||
+                              std::is_same_v<T, sycl::ext::oneapi::bfloat16>,
+                              "Unsupported async activation element type");
+            }
+            const T actual = packed_host[row * (size_t) K + (size_t) k];
+            uint16_t actual_bits = 0;
+            static_assert(sizeof(T) == sizeof(uint16_t), "XMX activation element must be 16-bit");
+            std::memcpy(&actual_bits, &actual, sizeof(T));
+            if (actual_bits != expected_bits) {
+                // Decode the exact bit patterns with GGML's reference conversions. This keeps
+                // diagnostics independent of host-side SYCL scalar conversion behaviour.
+                float expected_f;
+                if constexpr (std::is_same_v<T, sycl::half>) {
+                    expected_f = ggml_fp16_to_fp32(expected_bits);
+                } else {
+                    ggml_bf16_t expected_bf16{};
+                    expected_bf16.bits = expected_bits;
+                    expected_f = ggml_bf16_to_fp32(expected_bf16);
+                }
+                const float actual_f = (float) actual;
+                GGML_LOG_WARN(
+                    "[SYCL][MOE-GLU][VALIDATE] activation-pack mismatch at row=%zu k=%lld "
+                    "token=%zu route_slot=%zu source_slot=%zu source_f=% .9g "
+                    "expected_f=% .9g actual_f=% .9g abs_diff=% .9g expected_bits=0x%04x actual_bits=0x%04x\n",
+                    row, (long long) k, token, route_slot, source_slot, source_value,
+                    expected_f, actual_f, std::fabs(expected_f - actual_f),
+                    (unsigned) expected_bits, (unsigned) actual_bits);
+                return false;
+            }
+        }
+    }
+
+    GGML_LOG_INFO("[SYCL][MOE-GLU][VALIDATE] async activation pack matches CPU reference: rows=%zu K=%lld type_bytes=%zu\n",
+                  valid_rows, (long long) K, sizeof(T));
+    return true;
+}
+
+// Diagnostic lifetime fence: packed_x and tiles_dev are invocation-scoped pool
+// allocations. Normally the runner returns after enqueueing XMX work; enable this
+// fence to keep those allocations checked out until the GEMM event has completed.
+// This is intentionally separate from output-scatter fencing in ggml-sycl.cpp.
+static bool fg_async_wait_gemm_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_WAIT_GEMM");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_WAIT_GEMM: %d (hold packed inputs/descriptors through XMX completion)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+static bool fg_async_gemm_validation_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_GEMM");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_GEMM: %d (sync XMX reference comparison)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+// Compare the async compact MoE result against the established synchronous runner.
+// Both paths use the same XMX kernel and host tile scheduler. The reference input is
+// reconstructed from the already-validated async packed activations so the two runs
+// receive bit-identical FP16/BF16 inputs. This isolates differences in async execution,
+// dependency handling, and descriptor delivery without relying on generated text.
+template <typename T>
+static bool validate_async_gemm_output_against_sync(
+        ggml_type src0_type, bool reordered,
+        const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+        const void * up_base, size_t up_expert_stride, int up_blocks,
+        const T * packed_async, float * output_async,
+        size_t valid_rows, int64_t M, int64_t K,
+        const std::vector<int32_t> & host_offsets, int n_as,
+        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (packed_async == nullptr || output_async == nullptr || stream == nullptr ||
+        valid_rows == 0 || M <= 0 || K <= 0 || n_as <= 0 ||
+        host_offsets.size() != (size_t) n_as + 1 ||
+        valid_rows > SIZE_MAX / (size_t) K ||
+        valid_rows * (size_t) K > SIZE_MAX / sizeof(T) ||
+        valid_rows > SIZE_MAX / (size_t) M ||
+        valid_rows * (size_t) M > SIZE_MAX / sizeof(float)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid synchronous XMX comparison arguments\n");
+        return false;
+    }
+
+    const size_t input_elements = valid_rows * (size_t) K;
+    const size_t output_elements = valid_rows * (size_t) M;
+    std::vector<T> packed_host(input_elements);
+    stream->memcpy(packed_host.data(), packed_async, input_elements * sizeof(T)).wait();
+
+    // Every FP16/BF16 value is exactly representable as FP32; repacking this decoded
+    // buffer through the synchronous path recreates the same 16-bit input exactly.
+    std::vector<float> sync_input_host(input_elements);
+    for (size_t i = 0; i < input_elements; ++i) {
+        sync_input_host[i] = (float) packed_host[i];
+    }
+
+    std::vector<int64_t> sync_offsets(host_offsets.size());
+    for (size_t i = 0; i < host_offsets.size(); ++i) {
+        if (host_offsets[i] < 0 || (i != 0 && host_offsets[i] < host_offsets[i - 1])) {
+            GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid host expert offsets for synchronous reference\n");
+            return false;
+        }
+        sync_offsets[i] = host_offsets[i];
+    }
+    if (sync_offsets.front() != 0 || (size_t) sync_offsets.back() != valid_rows) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] synchronous reference offsets do not cover valid rows\n");
+        return false;
+    }
+
+    ggml_sycl_pool_alloc<float> sync_input_device(pool, input_elements);
+    ggml_sycl_pool_alloc<float> sync_output_device(pool, output_elements);
+    if (sync_input_device.get() == nullptr || sync_output_device.get() == nullptr) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] unable to allocate synchronous XMX reference buffers\n");
+        return false;
+    }
+    stream->memcpy(sync_input_device.get(), sync_input_host.data(), input_elements * sizeof(float)).wait();
+
+    if (!run_grouped_swiglu<T>(src0_type, reordered,
+            gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, 0,
+            sync_input_device.get(), sync_output_device.get(), sync_offsets.data(), n_as,
+            M, K, (int64_t) valid_rows, pool, stream, true)) {
+        // The synchronous runner can queue its activation pack before a later decline
+        // (for example, a descriptor allocation failure). Drain the queue before the
+        // temporary host/device buffers below are released to the pool.
+        stream->wait_and_throw();
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] synchronous XMX reference runner declined\n");
+        return false;
+    }
+
+    // Finish both launches before reading results or returning scratch buffers to the pool.
+    stream->wait_and_throw();
+    std::vector<float> async_host(output_elements);
+    std::vector<float> sync_host(output_elements);
+    stream->memcpy(async_host.data(), output_async, output_elements * sizeof(float)).wait();
+    stream->memcpy(sync_host.data(), sync_output_device.get(), output_elements * sizeof(float)).wait();
+
+    double sum_sq = 0.0;
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    size_t bitwise_mismatches = 0;
+    size_t above_tolerance = 0;
+    size_t first_mismatch = SIZE_MAX;
+    for (size_t i = 0; i < output_elements; ++i) {
+        const float actual_f = async_host[i];
+        const float expected_f = sync_host[i];
+        if (std::memcmp(&actual_f, &expected_f, sizeof(float)) != 0) {
+            ++bitwise_mismatches;
+        }
+        if (!std::isfinite(actual_f) || !std::isfinite(expected_f)) {
+            // NaN/Inf outputs are not accepted as a numerically valid MoE result,
+            // even when both paths happen to produce the same non-finite value.
+            ++above_tolerance;
+            if (first_mismatch == SIZE_MAX) first_mismatch = i;
+            continue;
+        }
+        const double actual = actual_f;
+        const double expected = expected_f;
+        const double diff = std::fabs(actual - expected);
+        const double rel = diff / std::max(std::fabs(expected), 1.0e-30);
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, rel);
+        sum_sq += diff * diff;
+        const double tolerance = 1.0e-6 + 1.0e-6 * std::fabs(expected);
+        if (diff > tolerance) {
+            ++above_tolerance;
+            if (first_mismatch == SIZE_MAX) first_mismatch = i;
+        }
+    }
+    const double rms = std::sqrt(sum_sq / (double) output_elements);
+    if (above_tolerance != 0) {
+        const size_t row = first_mismatch / (size_t) M;
+        const size_t col = first_mismatch % (size_t) M;
+        GGML_LOG_WARN(
+            "[SYCL][MOE-GLU][VALIDATE] compact MoE output differs from synchronous XMX reference: "
+            "rows=%zu M=%lld max_abs=% .9g max_rel=% .9g rms=% .9g bitwise_diff=%zu above_tol=%zu first=(row=%zu,col=%zu) "
+            "async=% .9g sync=% .9g\n",
+            valid_rows, (long long) M, max_abs, max_rel, rms, bitwise_mismatches, above_tolerance, row, col,
+            async_host[first_mismatch], sync_host[first_mismatch]);
+        return false;
+    }
+
+    GGML_LOG_INFO(
+        "[SYCL][MOE-GLU][VALIDATE] compact MoE output matches synchronous XMX reference: "
+        "rows=%zu M=%lld max_abs=% .9g max_rel=% .9g rms=% .9g bitwise_diff=%zu\n",
+        valid_rows, (long long) M, max_abs, max_rel, rms, bitwise_mismatches);
+    return true;
+}
+
+// Async-offset variant for separate gate/up tensors. The original host scheduler above
+// remains the default; this path reads back only compact expert boundaries and keeps
+// route mappings and activation gathering on the GPU.
+template <typename T>
+static bool run_grouped_swiglu_device_offsets(
+        ggml_type src0_type, bool reordered,
+        const void * gate_base, size_t gate_expert_stride, int gate_blocks,
+        const void * up_base, size_t up_expert_stride, int up_blocks,
+        const char * src1_original, size_t src1_nb1, size_t src1_nb2, int64_t src1_ne1, int64_t src1_ne2,
+        const mmid_row_mapping * row_mapping, float * dst, const int32_t * expert_offsets_device,
+        int n_as, int64_t M, int64_t K, int64_t total_rows,
+        const sycl::event & route_ready, sycl::event * gemm_done,
+        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    const uint64_t elements64 = (uint64_t) total_rows * (uint64_t) K;
+    if (elements64 > SIZE_MAX / sizeof(T) || expert_offsets_device == nullptr ||
+        row_mapping == nullptr || src1_original == nullptr || src1_nb1 == 0 || src1_nb2 == 0 ||
+        src1_ne1 <= 0 || src1_ne2 <= 0 || gemm_done == nullptr) {
+        return false;
+    }
+    const size_t elements = (size_t) elements64;
+    ggml_sycl_pool_alloc<T> packed_x(pool, elements);
+    if (packed_x.get() == nullptr) return false;
+
+    sycl::queue & q = *stream;
+    T * packed = packed_x.get();
+    const int32_t * offsets = expert_offsets_device;
+    const mmid_row_mapping * mapping = row_mapping;
+    const size_t pack_wg = std::min<size_t>((size_t) K,
+        q.get_device().get_info<sycl::info::device::max_work_group_size>());
+    if (pack_wg == 0) return false;
+
+    // Copy back only expert boundaries, not route IDs, mappings, or activations.
+    // The transfer is explicitly ordered after the GPU counting-sort completion.
+    std::vector<int32_t> host_offsets((size_t) n_as + 1);
+    sycl::event offsets_readback = q.submit([&](sycl::handler & h) {
+        h.depends_on(route_ready);
+        h.memcpy(host_offsets.data(), offsets, host_offsets.size() * sizeof(int32_t));
+    });
+    offsets_readback.wait();
+
+    if (host_offsets[0] != 0 || host_offsets[n_as] < 0 || host_offsets[n_as] > total_rows) return false;
+    for (int e = 0; e < n_as; ++e) {
+        if (host_offsets[(size_t) e + 1] < host_offsets[(size_t) e]) return false;
+    }
+    std::vector<tile_desc> small_tiles;
+    std::vector<tile_desc> large_tiles;
+    int64_t e = 0;
+    while (e < n_as) {
+        group gp{};
+        while (e < n_as && gp.n < MAX_EXPERTS) {
+            const int32_t first = host_offsets[(size_t) e];
+            const int32_t last = host_offsets[(size_t) e + 1];
+            if (last < first) return false;
+            if (last > first) {
+                gp.expert[gp.n] = (int32_t) e;
+                gp.off[gp.n] = first;
+                gp.off[gp.n + 1] = last;
+                ++gp.n;
+            }
+            ++e;
+        }
+        if (gp.n == 0) continue;
+        const int64_t avg_rows = ((int64_t) gp.off[gp.n] - gp.off[0]) / gp.n;
+        if (avg_rows < 96) append_tiles<small_config>(gp, small_tiles);
+        else                append_tiles<large_config>(gp, large_tiles);
+    }
+
+    const size_t n_small_tiles = small_tiles.size();
+    const size_t n_large_tiles = large_tiles.size();
+    if (n_small_tiles + n_large_tiles == 0) {
+        *gemm_done = route_ready;
+        return true;
+    }
+    if (n_small_tiles > (size_t) INT_MAX || n_large_tiles > (size_t) INT_MAX ||
+        n_small_tiles > SIZE_MAX - n_large_tiles) return false;
+
+    std::vector<tile_desc> tiles;
+    tiles.reserve(n_small_tiles + n_large_tiles);
+    tiles.insert(tiles.end(), small_tiles.begin(), small_tiles.end());
+    tiles.insert(tiles.end(), large_tiles.begin(), large_tiles.end());
+    ggml_sycl_pool_alloc<tile_desc> tiles_dev(pool, tiles.size());
+    if (tiles_dev.get() == nullptr) return false;
+
+    // Keep the route sort and activation gather on the GPU. The only host readback
+    // is the compact (n_experts + 1) boundary array required by the original exact-
+    // sized host tile scheduler. This avoids reading route IDs or row mappings back.
+    sycl::event pack_event = q.submit([&](sycl::handler & h) {
+        h.depends_on(route_ready);
+        sycl::local_accessor<int32_t, 1> route_info(sycl::range<1>(3), h);
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) total_rows, pack_wg), sycl::range<2>(1, pack_wg)),
+            [=](sycl::nd_item<2> item) {
+                const int32_t row = (int32_t) item.get_group(0);
+                const size_t lane = item.get_local_id(1);
+                if (lane == 0) {
+                    route_info[0] = offsets[n_as];
+                    if (row < route_info[0] && route_info[0] >= 0) {
+                        route_info[1] = mapping[row].i1;
+                        route_info[2] = mapping[row].i2;
+                    }
+                }
+                sycl::group_barrier(item.get_group());
+                const int32_t valid_rows = route_info[0];
+                if (valid_rows < 0 || row >= valid_rows) return;
+                const int32_t slot = route_info[1];
+                const int32_t token = route_info[2];
+                const float * src_row = (const float *)(src1_original + (size_t) token * src1_nb2 +
+                                                        (size_t) (slot % src1_ne1) * src1_nb1);
+                T * dst_row = packed + (size_t) row * K;
+                for (int64_t k = (int64_t) lane; k < K; k += (int64_t) pack_wg) {
+                    dst_row[k] = (T) src_row[k];
+                }
+            });
+    });
+
+    sycl::event descriptor_upload = q.submit([&](sycl::handler & h) {
+        h.memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc));
+    });
+    // The host descriptor vector is temporary; finish its upload before returning.
+    descriptor_upload.wait();
+    if (fg_async_io_validation_enabled()) {
+        // The pack event is the exact producer dependency used by the XMX kernels.
+        // Waiting here is intentional in validation mode and does not affect normal runs.
+        pack_event.wait();
+        const size_t valid_rows = (size_t) host_offsets[n_as];
+        if (total_rows % src1_ne2 != 0 ||
+            !validate_async_activation_pack(src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
+                                            total_rows / src1_ne2, mapping, packed, valid_rows, K, q)) {
+            return false;
+        }
+    }
+
+    const sycl::event ready = q.submit([&](sycl::handler & h) {
+        h.depends_on(pack_event);
+        h.single_task([=]() {});
+    });
+
+    const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    sycl::event small_done;
+    sycl::event large_done;
+    if (n_small_tiles != 0) {
+        small_done = q5
+            ? launch_layout_swiglu<small_config, T, true>(q, tiles_dev.get(),
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &ready)
+            : launch_layout_swiglu<small_config, T, false>(q, tiles_dev.get(),
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &ready);
+    }
+    if (n_large_tiles != 0) {
+        const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
+        large_done = q5
+            ? launch_layout_swiglu<large_config, T, true>(q, large_begin,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &ready)
+            : launch_layout_swiglu<large_config, T, false>(q, large_begin,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &ready);
+    }
+    if (n_small_tiles != 0 && n_large_tiles != 0) {
+        *gemm_done = q.submit([&](sycl::handler & h) {
+            h.depends_on(small_done);
+            h.depends_on(large_done);
+            h.single_task([=]() {});
+        });
+    } else {
+        *gemm_done = n_small_tiles != 0 ? small_done : large_done;
+    }
+    if (fg_async_wait_gemm_enabled()) {
+        gemm_done->wait_and_throw();
+        GGML_LOG_INFO("[SYCL][MOE-GLU][LIFETIME] GEMM completion fence passed\n");
+    }
+    if (fg_async_gemm_validation_enabled()) {
+        gemm_done->wait_and_throw();
+        if (!validate_async_gemm_output_against_sync<T>(
+                src0_type, reordered,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks,
+                packed, dst, (size_t) host_offsets[n_as], M, K, host_offsets, n_as,
+                pool, stream)) {
+            return false;
+        }
     }
     return true;
 }
@@ -1774,7 +2520,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
                                              size_t expert_stride, const float * src1, int32_t src1_prec,
                                              float * dst, const int64_t * expert_row_offsets,
                                              int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
-                                             ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+                                             ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                             const mmid_row_mapping * row_mapping, int64_t src1_ne1, int64_t src1_ne2) {
     if (!fg_xmxg::enabled()) {
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: grouped XMXG feature is disabled\n");
         return false;
@@ -1864,12 +2611,14 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
     if (combo == 4) {
         return fg_xmxg::run_grouped_swiglu<sycl::half>(src0_type, reordered,
             src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
-            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+            row_mapping, src1_ne1, src1_ne2);
     }
     using bf16 = sycl::ext::oneapi::bfloat16;
     return fg_xmxg::run_grouped_swiglu<bf16>(src0_type, reordered,
         src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
-        src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+        src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+        row_mapping, src1_ne1, src1_ne2);
 #endif
 }
 
@@ -1882,7 +2631,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         const void * up_base, size_t up_expert_stride,
         const float * src1, int32_t src1_prec, float * dst,
         const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
-        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+        ggml_sycl_pool & pool, dpct::queue_ptr stream,
+        const mmid_row_mapping * row_mapping, int64_t src1_ne1, int64_t src1_ne2) {
     if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
@@ -1938,12 +2688,69 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
     if (combo == 4) {
         return fg_xmxg::run_grouped_swiglu<sycl::half>(src0_type, reordered,
             gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
-            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+            row_mapping, src1_ne1, src1_ne2);
     }
     using bf16 = sycl::ext::oneapi::bfloat16;
     return fg_xmxg::run_grouped_swiglu<bf16>(src0_type, reordered,
         gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
-        src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream);
+        src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+        row_mapping, src1_ne1, src1_ne2);
+#endif
+}
+
+// Device-offset variant for separate gate/up SwiGLU. Only the compact expert-boundary
+// array is read back; the full route mapping and activation gather remain device-resident.
+bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
+        ggml_type src0_type, bool reordered,
+        const void * gate_base, size_t gate_expert_stride,
+        const void * up_base, size_t up_expert_stride,
+        const char * src1_original, size_t src1_nb1, size_t src1_nb2, int64_t src1_ne1, int64_t src1_ne2,
+        const mmid_row_mapping * row_mapping, int32_t src1_prec, float * dst,
+        const int32_t * expert_offsets_device, int64_t n_as, int64_t M, int64_t K,
+        int64_t total_rows, const sycl::event & route_ready, sycl::event * gemm_done,
+        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+        return false;
+    }
+    if (gate_base == nullptr || up_base == nullptr || src1_original == nullptr || row_mapping == nullptr ||
+        dst == nullptr || expert_offsets_device == nullptr || gemm_done == nullptr ||
+        src1_nb1 == 0 || src1_nb2 == 0 || src1_ne1 <= 0 || src1_ne2 <= 0 || n_as <= 0 || n_as > INT32_MAX ||
+        M <= 0 || M % 128 != 0 || M > INT32_MAX || K <= 0 || K % QK_K != 0 || K > INT32_MAX ||
+        total_rows <= 0 || total_rows > INT32_MAX || gate_expert_stride == 0 || up_expert_stride == 0 || !stream) {
+        return false;
+    }
+#if defined(GGML_SYCL_XMX_AOT_SG) && GGML_SYCL_XMX_AOT_SG != 8
+    return false;
+#else
+    const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
+    if (combo != 4 && combo != 7) return false;
+
+    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+    if (gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
+        gate_expert_stride / block_bytes > INT32_MAX || up_expert_stride / block_bytes > INT32_MAX) {
+        return false;
+    }
+    const int gate_blocks = (int) (gate_expert_stride / block_bytes);
+    const int up_blocks = (int) (up_expert_stride / block_bytes);
+    const uint64_t expected_blocks = (uint64_t) M * (uint64_t) (K / QK_K);
+    if ((uint64_t) gate_blocks != expected_blocks || (uint64_t) up_blocks != expected_blocks) return false;
+
+    if (combo == 4) {
+        return fg_xmxg::run_grouped_swiglu_device_offsets<sycl::half>(
+            src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
+            row_mapping, dst, expert_offsets_device,
+            (int) n_as, M, K, total_rows, route_ready, gemm_done, pool, stream);
+    }
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    return fg_xmxg::run_grouped_swiglu_device_offsets<bf16>(
+        src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
+        up_base, up_expert_stride, up_blocks, src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
+        row_mapping, dst, expert_offsets_device,
+        (int) n_as, M, K, total_rows, route_ready, gemm_done, pool, stream);
 #endif
 }
 

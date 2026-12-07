@@ -93,7 +93,9 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
                                              size_t expert_stride, const float * src1, int32_t src1_prec,
                                              float * dst, const int64_t * expert_row_offsets,
                                              int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
-                                             ggml_sycl_pool & pool, dpct::queue_ptr stream);
+                                             ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                             const mmid_row_mapping * row_mapping = nullptr,
+                                             int64_t src1_ne1 = 0, int64_t src1_ne2 = 0);
 // Fused gate-up/SwiGLU for two separate expert tensors sharing activation and expert IDs.
 bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         ggml_type src0_type, bool reordered,
@@ -101,6 +103,19 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         const void * up_base, size_t up_expert_stride,
         const float * src1, int32_t src1_prec, float * dst,
         const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
+        ggml_sycl_pool & pool, dpct::queue_ptr stream,
+        const mmid_row_mapping * row_mapping = nullptr,
+        int64_t src1_ne1 = 0, int64_t src1_ne2 = 0);
+// Opt-in prefill path that keeps row mappings on device and reads back only compact expert boundaries
+// for the original host-side tile scheduler.
+bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
+        ggml_type src0_type, bool reordered,
+        const void * gate_base, size_t gate_expert_stride,
+        const void * up_base, size_t up_expert_stride,
+        const char * src1_original, size_t src1_nb1, size_t src1_nb2, int64_t src1_ne1, int64_t src1_ne2,
+        const mmid_row_mapping * row_mapping, int32_t src1_prec, float * dst,
+        const int32_t * expert_offsets_device, int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
+        const sycl::event & route_ready, sycl::event * gemm_done,
         ggml_sycl_pool & pool, dpct::queue_ptr stream);
 // Fused weighted down projection. row_mapping maps compact expert-sorted rows back to
 // (slot, token); route_weights is [n_tokens, n_ids], and sum_dst is [M, n_tokens].
