@@ -1357,7 +1357,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
         };
 
-        common_fit_params(params.model.path.c_str(), &mparams, &cparams,
+        common_fit_params(params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
@@ -1366,7 +1366,18 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = nullptr;
+    const auto model_paths = params.model.get_paths();
+    if (model_paths.size() > 1) {
+        std::vector<const char *> model_path_ptrs;
+        model_path_ptrs.reserve(model_paths.size());
+        for (const auto & path : model_paths) {
+            model_path_ptrs.push_back(path.c_str());
+        }
+        model = llama_model_load_from_splits(model_path_ptrs.data(), model_path_ptrs.size(), mparams);
+    } else {
+        model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    }
     if (model == NULL) {
         return;
     }

@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <string>
 #include <vector>
 
 enum common_params_fit_status {
@@ -37,9 +38,26 @@ common_params_fit_status common_fit_params(
       const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
+// Variant used when the model has extra GGUF shards (for example a separate PLE table).
+common_params_fit_status common_fit_params(
+     const std::vector<std::string> & paths_model,
+                 llama_model_params * mparams,
+               llama_context_params * cparams,
+                              float * tensor_split,
+   llama_model_tensor_buft_override * tensor_buft_overrides,
+                             size_t * margins,
+                           uint32_t   n_ctx_min,
+      const common_fit_extra_model * extra,
+                     ggml_log_level   log_level);
+
 // print estimated memory to stdout
 void common_fit_print(
                          const char * path_model,
+                 llama_model_params * mparams,
+               llama_context_params * cparams);
+
+void common_fit_print(
+     const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams);
 

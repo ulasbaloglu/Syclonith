@@ -312,6 +312,20 @@ struct common_params_model {
     std::string hf_repo     = ""; // HF repo
     std::string hf_file     = ""; // HF file
     std::string docker_repo = ""; // Docker repo
+    std::vector<std::string> shards; // additional GGUF shards (e.g. a separate PLE table)
+
+    std::vector<std::string> get_paths() const {
+        std::vector<std::string> paths;
+        if (!path.empty()) {
+            paths.push_back(path);
+        }
+        for (const auto & shard : shards) {
+            if (!shard.empty() && std::find(paths.begin(), paths.end(), shard) == paths.end()) {
+                paths.push_back(shard);
+            }
+        }
+        return paths;
+    }
 
     std::string get_name() const {
         if (!hf_repo.empty()) {
