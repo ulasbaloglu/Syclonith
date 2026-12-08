@@ -1099,8 +1099,9 @@ template <int SGM_, int SGN_, int MT_, int NT_> struct config {
     static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_;
     static constexpr int KS = 32, BM = SGM * MT * 8, BN = SGN * NT * SG, WG = SGM * SGN * SG;
 };
-using small_config = config<2, 8, 4, 2>; // 64 x 128, 16 subgroups of 8
-using large_config = config<4, 4, 4, 4>; // 128 x 128, 16 subgroups of 8
+using tiny_config  = config<1, 16, 1, 1>; // 8 x 128, short decode/verification batches
+using small_config = config<2, 8, 4, 2>;  // 64 x 128, 16 subgroups of 8
+using large_config = config<4, 4, 4, 4>;  // 128 x 128, 16 subgroups of 8
 
 static inline void scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
     if (j < 4) {
@@ -1215,6 +1216,19 @@ static bool xmxg_swiglu_double_buffer_enabled() {
     return enabled;
 }
 
+// Experimental BM8 scheduler for short MoE decode/verification batches.
+// Default OFF: existing single-token decode and large-prefill heuristics remain unchanged.
+static bool small_batch_xmx_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_XMXG_SMALL_BATCH");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_XMXG_SMALL_BATCH: %d (%s; default OFF, set to 1 to opt in)\n",
+                      result ? 1 : 0, value == nullptr ? "default" : "environment override");
+        return result;
+    }();
+    return enabled;
+}
+
 template <class C>
 static void append_tiles(const group & gp, std::vector<tile_desc> & tiles) {
     for (int i = 0; i < gp.n; ++i) {
@@ -1225,6 +1239,7 @@ static void append_tiles(const group & gp, std::vector<tile_desc> & tiles) {
     }
 }
 
+template <typename T, bool REORDERED, bool Q5, bool SUMMED> class tiny_kernel;
 template <typename T, bool REORDERED, bool Q5, bool SUMMED> class small_kernel;
 template <typename T, bool REORDERED, bool Q5, bool SUMMED> class large_kernel;
 template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED>
@@ -1238,7 +1253,13 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
+        // SUMMED stores one 8x8 result per subgroup in the A-bank scratch.
+        // BM8 needs a larger scratch allocation than its activation tile alone.
+        constexpr size_t SUM_SCRATCH_ELEMS = (size_t) (WG / SG) * 8 * TN * sizeof(float) / sizeof(T);
+        constexpr size_t SA_ELEMS = SUMMED && std::is_same_v<C, tiny_config> &&
+                                    SUM_SCRATCH_ELEMS > (size_t) BM * LDA
+                                  ? SUM_SCRATCH_ELEMS : (size_t) BM * LDA;
+        sycl::local_accessor<T, 1> sa(SA_ELEMS, h), sb(BN * LDB, h);
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1352,7 +1373,10 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
                           const mmid_row_mapping * row_mapping, const float * route_weights,
                           int n_ids, float * sum_dst) {
     if (reordered) {
-        if constexpr (std::is_same_v<C, small_config>) {
+        if constexpr (std::is_same_v<C, tiny_config>) {
+            launch<C, tiny_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+        } else if constexpr (std::is_same_v<C, small_config>) {
             launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         } else {
@@ -1360,7 +1384,10 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         }
     } else {
-        if constexpr (std::is_same_v<C, small_config>) {
+        if constexpr (std::is_same_v<C, tiny_config>) {
+            launch<C, tiny_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+        } else if constexpr (std::is_same_v<C, small_config>) {
             launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
                 X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
         } else {
@@ -1675,7 +1702,14 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
     return q.submit([&](sycl::handler & h) {
         h.depends_on(dependency);
         h.depends_on(tile_prefix_ready);
-        sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
+        // Partial 8x8 subgroup stores alias the A-bank scratch when the last M tile
+        // is smaller than 8 rows. BM8 therefore needs room for every subgroup's
+        // temporary F32 tile, not only its compact activation rows.
+        constexpr size_t PARTIAL_FLOATS = (size_t) (WG / SG) * 8 * TN;
+        constexpr size_t SA_ELEMS = std::is_same_v<C, tiny_config> &&
+                                    PARTIAL_FLOATS * sizeof(float) / sizeof(T) > (size_t) BM * LDA
+                                  ? PARTIAL_FLOATS * sizeof(float) / sizeof(T) : (size_t) BM * LDA;
+        sycl::local_accessor<T, 1> sa(SA_ELEMS, h), sb(BN * LDB, h);
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) tile_capacity, (size_t) nb * WG}, {1, (size_t) WG}), props,
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -1855,13 +1889,14 @@ static sycl::event launch_layout_swiglu_device_offsets(
         up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, N, K, dependency, tile_prefix_ready);
 }
 
-// Build separate BM64/BM128 expert-tile prefixes from the original 16-expert
-// grouping heuristic. All counts and prefix writes stay on the device; the host
-// only supplies conservative launch capacities.
+// Build expert-tile prefixes from the original 16-expert grouping heuristic.
+// Normal batches keep BM64/BM128. The opt-in short-batch path writes BM8 counts
+// into the small prefix and leaves the large prefix empty. All prefix writes stay
+// on the device; the host only supplies conservative launch capacities.
 static sycl::event build_swiglu_tile_prefixes(
         sycl::queue & q, const int32_t * expert_offsets_device, int n_as,
         int32_t * small_tile_prefix_device, int32_t * large_tile_prefix_device,
-        const sycl::event & route_ready) {
+        bool small_batch, const sycl::event & route_ready) {
     return q.submit([&](sycl::handler & h) {
         h.depends_on(route_ready);
         h.single_task([=]() {
@@ -1896,7 +1931,9 @@ static sycl::event build_swiglu_tile_prefixes(
                 for (int e = group_begin; e < expert; ++e) {
                     if (active_index < active_experts && active_ids[active_index] == e) {
                         const int32_t rows = expert_offsets_device[e + 1] - expert_offsets_device[e];
-                        if (use_small) {
+                        if (small_batch) {
+                            small_total += (rows + tiny_config::BM - 1) / tiny_config::BM;
+                        } else if (use_small) {
                             small_total += (rows + small_config::BM - 1) / small_config::BM;
                         } else {
                             large_total += (rows + large_config::BM - 1) / large_config::BM;
@@ -2424,7 +2461,9 @@ static bool run_grouped_swiglu_device_offsets(
     const mmid_row_mapping * mapping = row_mapping;
     const size_t pack_wg = std::min<size_t>((size_t) K,
         q.get_device().get_info<sycl::info::device::max_work_group_size>());
-    const size_t small_capacity64 = (size_t) n_as + ((size_t) total_rows + small_config::BM - 1) / small_config::BM;
+    const bool small_batch = small_batch_xmx_enabled() && src1_ne2 >= 2 && src1_ne2 <= 8;
+    const int small_bm = small_batch ? tiny_config::BM : small_config::BM;
+    const size_t small_capacity64 = (size_t) n_as + ((size_t) total_rows + small_bm - 1) / small_bm;
     const size_t large_capacity64 = (size_t) n_as + ((size_t) total_rows + large_config::BM - 1) / large_config::BM;
     if (pack_wg == 0 || small_capacity64 > (size_t) INT_MAX || large_capacity64 > (size_t) INT_MAX) {
         return false;
@@ -2464,42 +2503,58 @@ static bool run_grouped_swiglu_device_offsets(
     });
 
     const sycl::event tile_prefix_ready = build_swiglu_tile_prefixes(
-        q, offsets, n_as, scratch->small_tile_prefix, scratch->large_tile_prefix, route_ready);
+        q, offsets, n_as, scratch->small_tile_prefix, scratch->large_tile_prefix, small_batch, route_ready);
 
     if (g_ggml_sycl_debug) {
-        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] device tile scheduler: bounded capacities small=%d (BM=64) "
-                      "large=%d (BM=128); prefixes generated on device\n",
-                      small_capacity, large_capacity);
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] device tile scheduler: small=%d (BM=%d) large=%d (BM=128)%s; prefixes generated on device\n",
+                      small_capacity, small_bm, large_capacity, small_batch ? " [short-batch]" : "");
     }
 
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
-    const sycl::event small_done = q5
-        ? launch_layout_swiglu_device_offsets<small_config, T, true>(
-            q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
-            gate_base, gate_expert_stride, gate_blocks,
-            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-            pack_event, tile_prefix_ready)
-        : launch_layout_swiglu_device_offsets<small_config, T, false>(
-            q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
-            gate_base, gate_expert_stride, gate_blocks,
-            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-            pack_event, tile_prefix_ready);
-    const sycl::event large_done = q5
-        ? launch_layout_swiglu_device_offsets<large_config, T, true>(
-            q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
-            gate_base, gate_expert_stride, gate_blocks,
-            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-            pack_event, tile_prefix_ready)
-        : launch_layout_swiglu_device_offsets<large_config, T, false>(
-            q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
-            gate_base, gate_expert_stride, gate_blocks,
-            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-            pack_event, tile_prefix_ready);
-    *gemm_done = q.submit([&](sycl::handler & h) {
-        h.depends_on(small_done);
-        h.depends_on(large_done);
-        h.single_task([=]() {});
-    });
+    const sycl::event small_done = small_batch
+        ? (q5
+            ? launch_layout_swiglu_device_offsets<tiny_config, T, true>(
+                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                pack_event, tile_prefix_ready)
+            : launch_layout_swiglu_device_offsets<tiny_config, T, false>(
+                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                pack_event, tile_prefix_ready))
+        : (q5
+            ? launch_layout_swiglu_device_offsets<small_config, T, true>(
+                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                pack_event, tile_prefix_ready)
+            : launch_layout_swiglu_device_offsets<small_config, T, false>(
+                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                pack_event, tile_prefix_ready));
+    if (small_batch) {
+        // The short-batch prefix contains every expert tile, so the BM128 pass is absent.
+        *gemm_done = small_done;
+    } else {
+        const sycl::event large_done = q5
+            ? launch_layout_swiglu_device_offsets<large_config, T, true>(
+                q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                pack_event, tile_prefix_ready)
+            : launch_layout_swiglu_device_offsets<large_config, T, false>(
+                q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+                gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                pack_event, tile_prefix_ready);
+        *gemm_done = q.submit([&](sycl::handler & h) {
+            h.depends_on(small_done);
+            h.depends_on(large_done);
+            h.single_task([=]() {});
+        });
+    }
 
     if (fg_async_io_validation_enabled() || fg_async_gemm_validation_enabled()) {
         // Explicit validation modes may read back the small offsets array. The production
@@ -2543,7 +2598,8 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
                         int64_t n_as, int64_t M, int64_t K, int64_t valid_rows,
                         int blocks, ggml_sycl_pool & pool, dpct::queue_ptr stream,
                         const mmid_row_mapping * row_mapping, const float * route_weights,
-                        int n_ids, int64_t n_tokens, float * sum_dst) {
+                        int n_ids, int64_t n_tokens, float * sum_dst,
+                        bool small_batch_tiles = false) {
     const uint64_t elements64 = (uint64_t) valid_rows * (uint64_t) K;
     if (elements64 > SIZE_MAX / sizeof(T)) return false;
     const size_t elements = (size_t) elements64;
@@ -2567,10 +2623,11 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
         packed[i] = (T) src1[i];
     });
 
-    // Retain the existing per-16-expert shape heuristic, but build one global
-    // tile list for each kernel configuration. The Intel engine uses the same
-    // work-item-table principle: each workgroup reads its expert/row descriptor
-    // directly instead of launching a separate kernel for each expert batch.
+    // Retain the existing per-16-expert shape heuristic for normal batches. In
+    // short-batch mode use BM8 for every expert so a small verification batch is
+    // not padded to BM64. The Intel engine uses the same work-item-table principle:
+    // each workgroup reads its expert/row descriptor directly.
+    std::vector<tile_desc> tiny_tiles;
     std::vector<tile_desc> small_tiles;
     std::vector<tile_desc> large_tiles;
     int64_t e = 0;
@@ -2591,16 +2648,19 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
 
         const int64_t group_rows = (int64_t) gp.off[gp.n] - gp.off[0];
         const int64_t avg_rows = group_rows / gp.n;
-        if (avg_rows < 96) {
+        if (small_batch_tiles) {
+            append_tiles<tiny_config>(gp, tiny_tiles);
+        } else if (avg_rows < 96) {
             append_tiles<small_config>(gp, small_tiles);
         } else {
             append_tiles<large_config>(gp, large_tiles);
         }
     }
 
+    const size_t n_tiny_tiles = tiny_tiles.size();
     const size_t n_small_tiles = small_tiles.size();
     const size_t n_large_tiles = large_tiles.size();
-    if (n_small_tiles > (size_t) INT_MAX || n_large_tiles > (size_t) INT_MAX) {
+    if (n_tiny_tiles > (size_t) INT_MAX || n_small_tiles > (size_t) INT_MAX || n_large_tiles > (size_t) INT_MAX) {
         GGML_LOG_WARN("%s: MoE tile schedule exceeds the supported launch range\n", __func__);
         return false;
     }
@@ -2609,7 +2669,8 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
     // The host buffer is local to this function, so the copy must complete before
     // returning or the asynchronous transfer could read freed/reused memory.
     std::vector<tile_desc> tiles;
-    tiles.reserve(n_small_tiles + n_large_tiles);
+    tiles.reserve(n_tiny_tiles + n_small_tiles + n_large_tiles);
+    tiles.insert(tiles.end(), tiny_tiles.begin(), tiny_tiles.end());
     tiles.insert(tiles.end(), small_tiles.begin(), small_tiles.end());
     tiles.insert(tiles.end(), large_tiles.begin(), large_tiles.end());
     if (tiles.empty()) return true;
@@ -2623,17 +2684,26 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
 
     const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    if (n_tiny_tiles != 0) {
+        if (q5) launch_layout<tiny_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+            packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
+            row_mapping, route_weights, n_ids, sum_dst);
+        else    launch_layout<tiny_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+            packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
+            row_mapping, route_weights, n_ids, sum_dst);
+    }
     if (n_small_tiles != 0) {
-        if (q5) launch_layout<small_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+        const tile_desc * small_begin = tiles_dev.get() + n_tiny_tiles;
+        if (q5) launch_layout<small_config, T, true, SUMMED>(q, small_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
             row_mapping, route_weights, n_ids, sum_dst);
-        else    launch_layout<small_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
+        else    launch_layout<small_config, T, false, SUMMED>(q, small_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
             row_mapping, route_weights, n_ids, sum_dst);
     }
 
     if (n_large_tiles != 0) {
-        const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
+        const tile_desc * large_begin = tiles_dev.get() + n_tiny_tiles + n_small_tiles;
         if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
             row_mapping, route_weights, n_ids, sum_dst);
@@ -3009,17 +3079,24 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_sum(ggml_type src0_type, bool reordered, con
         if (expert_row_offsets[e + 1] > INT32_MAX) return false;
     }
     const int64_t valid_rows = expert_row_offsets[n_as];
-    if (n_active == 0 || valid_rows <= n_active * 64 || valid_rows > total_rows) return false;
+    const bool small_batch = fg_xmxg::small_batch_xmx_enabled() &&
+                             n_tokens >= 2 && n_tokens <= 8 && valid_rows <= n_active * 8;
+    if (n_active == 0 || valid_rows > total_rows ||
+        (valid_rows <= n_active * 64 && !small_batch)) return false;
 
+    if (small_batch && g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-DOWN][XMXG] short-batch BM8 scheduler enabled: tokens=%lld routed_rows=%lld active_experts=%lld\n",
+                      (long long) n_tokens, (long long) valid_rows, (long long) n_active);
+    }
     if (combo == 4) {
         return fg_xmxg::run_grouped<sycl::half, true>(src0_type, reordered, src0_base, expert_stride,
             src1, nullptr, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
-            row_mapping, route_weights, n_ids, n_tokens, sum_dst);
+            row_mapping, route_weights, n_ids, n_tokens, sum_dst, small_batch);
     }
     using bf16 = sycl::ext::oneapi::bfloat16;
     return fg_xmxg::run_grouped<bf16, true>(src0_type, reordered, src0_base, expert_stride,
         src1, nullptr, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
-        row_mapping, route_weights, n_ids, n_tokens, sum_dst);
+        row_mapping, route_weights, n_ids, n_tokens, sum_dst, small_batch);
 #endif
 }
 

@@ -78,6 +78,7 @@
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
+#include "ggml-sycl/qsa-select.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
 #include "ggml-sycl/conv2d-transpose.hpp"
@@ -7713,6 +7714,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_sycl_op_lightning_indexer(ctx, dst);
             break;
+        case GGML_OP_QSA_SELECT:
+            ggml_sycl_op_qsa_select(ctx, dst);
+            break;
         case GGML_OP_DUP:
             ggml_sycl_dup(ctx, dst);
             break;
@@ -9508,6 +9512,54 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 op->src[3]->type == GGML_TYPE_F16 &&
                 op->type == GGML_TYPE_F32 &&
                 op->src[0]->ne[0] == WARP_SIZE * 8;
+        case GGML_OP_QSA_SELECT: {
+            if (!ggml_sycl_qsa_select_enabled() || op->src[2] == nullptr) {
+                return false;
+            }
+            const int32_t mode = ggml_get_op_params_i32(op, 1);
+            // Keep the first SYCL QSA bring-up to single-submit kernels. The dense and
+            // pool-layout modes use multi-submit/event dependencies and remain on the
+            // existing CPU fallback until command-graph execution is validated.
+            if (mode == GGML_QSA_SELECT_DENSE ||
+                mode == GGML_QSA_SELECT_POOL_MEMBERS ||
+                mode == GGML_QSA_SELECT_POOL_REP ||
+                mode == GGML_QSA_SELECT_POOL_END) {
+                return false;
+            }
+            const ggml_tensor * vis = op->src[2];
+            const bool vis_by_pos = vis->type == GGML_TYPE_I32 && ggml_is_contiguous(vis);
+            const bool vis_by_mask = vis->type == GGML_TYPE_F16 &&
+                vis->nb[0] == ggml_type_size(GGML_TYPE_F16) &&
+                vis->nb[2] == vis->ne[1] * vis->nb[1] &&
+                vis->nb[3] == vis->ne[2] * vis->nb[2];
+            const bool query_pos_ok = op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(op->src[3]);
+            if (mode == GGML_QSA_SELECT_ROWS || mode == GGML_QSA_SELECT_MASK || mode == GGML_QSA_SELECT_DENSE) {
+                const bool need_selection = op->src[0] && op->src[1] &&
+                    op->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[0]) &&
+                    op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]);
+                if (!need_selection) {
+                    return false;
+                }
+                if (mode == GGML_QSA_SELECT_ROWS) {
+                    return op->type == GGML_TYPE_I32 && (vis_by_pos || vis_by_mask) &&
+                        (!vis_by_pos || query_pos_ok);
+                }
+                return op->type == GGML_TYPE_F16 && (vis_by_pos || vis_by_mask) &&
+                    (!vis_by_pos || query_pos_ok);
+            }
+            if (mode == GGML_QSA_SELECT_CAUSAL) {
+                return op->type == GGML_TYPE_F16 && vis_by_pos && query_pos_ok;
+            }
+            if (mode == GGML_QSA_SELECT_POOL_MEMBERS || mode == GGML_QSA_SELECT_POOL_REP ||
+                mode == GGML_QSA_SELECT_POOL_END) {
+                return op->type == GGML_TYPE_I32 && vis_by_pos && op->src[3] != nullptr &&
+                    op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3]) &&
+                    ggml_nelements(op->src[3]) == 4;
+            }
+            // Tile-list/mask modes remain on the existing fallback path until SYCL sparse flash attention supports them.
+            return false;
+        }
         case GGML_OP_CPY:
             {
                 ggml_type src0_type = op->src[0]->type;

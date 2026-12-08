@@ -1436,6 +1436,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    architecture_adapter_selected = false;
     std::unique_ptr<syclonith::speculative::Qwen35MoEMTPRuntime> qwen35moe_runtime;
 
+    bool use_device_draft_handoff = false;
+    bool mtp_timing_enabled = false;
+    uint64_t mtp_timing_rounds = 0;
+    uint64_t mtp_timing_steps = 0;
+    double mtp_timing_graph_ms = 0.0;
+    double mtp_timing_sample_ms = 0.0;
+    double mtp_timing_handoff_ms = 0.0;
+
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
@@ -1555,6 +1563,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+
+        static const bool self_h_device_requested = getenv("LLAMA_MTP_DRAFT_H_DEVICE") &&
+                atoi(getenv("LLAMA_MTP_DRAFT_H_DEVICE")) != 0;
+        use_device_draft_handoff = self_h_device_requested && n_seq == 1 && n_mtp_layers == 1 &&
+                !chain_heads && !is_mem_shared && llama_set_mtp_h_self_enabled(ctx_dft, true);
+        mtp_timing_enabled = getenv("LLAMA_MTP_TIMING") && atoi(getenv("LLAMA_MTP_TIMING")) != 0;
+        if (self_h_device_requested && !use_device_draft_handoff) {
+            SPC_WRN("%s", "GPU-resident draft hidden-state handoff unavailable for this MTP configuration; using CPU handoff\n");
+        } else if (use_device_draft_handoff) {
+            SPC_INF("%s", "GPU-resident iterative MTP hidden-state handoff enabled (LLAMA_MTP_DRAFT_H_DEVICE=1)\n");
+        }
 
         // pipeline stages (the only targets that call it): a prompt batch taken ubatch by ubatch during the target's
         // decode; its host buffer then holds no nextn rows of a whole -b (raised to the context with the stages)
@@ -1982,6 +2001,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        double mtp_graph_ms = 0.0;
+        double mtp_sample_ms = 0.0;
+        double mtp_handoff_ms = 0.0;
+        uint64_t mtp_steps = 0;
 
         // DIAGNOSTIC (LLAMA_MTP_KV_HASH=1): the draft's state of each drafting sequence at the first draft after a
         // prompt batch (its K/V of the prompt) and its deferred rows, hashed: the paths that feed it (host rows, device
@@ -2087,7 +2110,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            const auto mtp_graph_start = std::chrono::steady_clock::now();
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            mtp_graph_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - mtp_graph_start).count();
+            ++mtp_steps;
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2113,8 +2140,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
+                const auto mtp_sample_start = std::chrono::steady_clock::now();
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                mtp_sample_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - mtp_sample_start).count();
+                const float * h_row = nullptr;
+                auto get_h_row = [&]() -> const float * {
+                    if (!h_row) {
+                        const auto mtp_h_start = std::chrono::steady_clock::now();
+                        h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                        mtp_handoff_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - mtp_h_start).count();
+                    }
+                    return h_row;
+                };
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -2154,7 +2193,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
-                    chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
+                    const float * h_cur = get_h_row();
+                    chain_h[seq_id].insert(chain_h[seq_id].end(), h_cur, h_cur + n_embd);
 
                     const int n_rows = (int) result.size() + 1; // id_last + tokens drafted so far
                     for (int t = 0; t < n_rows; ++t) {
@@ -2167,11 +2207,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
                     // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
-                    batch.set_embd(idx, { h_row, 1, (size_t) n_embd });
+                    batch.set_embd(idx, { get_h_row(), 1, (size_t) n_embd });
                     i_last[seq_id] = idx;
                 } else {
                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
-                    batch.set_embd(idx, { h_row, 1, (size_t) n_embd });
+                    bool device_handoff = false;
+                    if (use_device_draft_handoff) {
+                        const auto mtp_h_start = std::chrono::steady_clock::now();
+                        device_handoff = llama_set_mtp_h_from_self(ctx_dft);
+                        mtp_handoff_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - mtp_h_start).count();
+                    }
+                    if (!device_handoff) {
+                        batch.set_embd(idx, { get_h_row(), 1, (size_t) n_embd });
+                    }
                     i_last[seq_id] = idx;
                 }
             }
@@ -2195,6 +2244,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+            }
+        }
+
+        if (mtp_timing_enabled) {
+            mtp_timing_rounds++;
+            mtp_timing_steps += mtp_steps;
+            mtp_timing_graph_ms += mtp_graph_ms;
+            mtp_timing_sample_ms += mtp_sample_ms;
+            mtp_timing_handoff_ms += mtp_handoff_ms;
+            if (mtp_timing_rounds >= 16) {
+                SPC_INF("MTP timing (%llu rounds, %llu draft steps): draft-decode wall %.2f ms/round, sampler %.2f ms/round, hidden-row host/API %.2f ms/round, mode=%s\n",
+                        (unsigned long long) mtp_timing_rounds, (unsigned long long) mtp_timing_steps,
+                        mtp_timing_graph_ms / (double) mtp_timing_rounds,
+                        mtp_timing_sample_ms / (double) mtp_timing_rounds,
+                        mtp_timing_handoff_ms / (double) mtp_timing_rounds,
+                        use_device_draft_handoff ? "device" : "host");
+                mtp_timing_rounds = 0;
+                mtp_timing_graph_ms = 0.0;
+                mtp_timing_sample_ms = 0.0;
+                mtp_timing_handoff_ms = 0.0;
+                mtp_timing_steps = 0;
             }
         }
     }
