@@ -106,8 +106,15 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         ggml_sycl_pool & pool, dpct::queue_ptr stream,
         const mmid_row_mapping * row_mapping = nullptr,
         int64_t src1_ne1 = 0, int64_t src1_ne2 = 0);
-// Opt-in prefill path that keeps row mappings on device and reads back only compact expert boundaries
-// for the original host-side tile scheduler.
+// Query whether the device-offset grouped SwiGLU path can handle this XMX
+// precision request on the supplied queue. Used by graph preflight so a graph
+// never captures a fused node that would fall back to the host scheduler.
+bool ggml_sycl_xmxg_q4k_q5k_swiglu_separate_device_offsets_available(
+        ggml_type src0_type, int32_t src1_prec, dpct::queue_ptr stream);
+// Prefill path that keeps expert offsets and tile prefixes on device.
+// Enabled by default for supported shapes; GGML_SYCL_MOE_GLU_ASYNC_OFFSETS=0
+// selects the host scheduler. Bounded tile grids resolve expert/row tiles from
+// device prefix arrays without host readback or descriptor uploads.
 bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
         ggml_type src0_type, bool reordered,
         const void * gate_base, size_t gate_expert_stride,
@@ -116,6 +123,7 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
         const mmid_row_mapping * row_mapping, int32_t src1_prec, float * dst,
         const int32_t * expert_offsets_device, int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
         const sycl::event & route_ready, sycl::event * gemm_done,
+        const ggml_sycl_moe_scratch_view * scratch,
         ggml_sycl_pool & pool, dpct::queue_ptr stream);
 // Fused weighted down projection. row_mapping maps compact expert-sorted rows back to
 // (slot, token); route_weights is [n_tokens, n_ids], and sum_dst is [M, n_tokens].

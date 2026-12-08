@@ -1855,6 +1855,62 @@ static sycl::event launch_layout_swiglu_device_offsets(
         up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, N, K, dependency, tile_prefix_ready);
 }
 
+// Build separate BM64/BM128 expert-tile prefixes from the original 16-expert
+// grouping heuristic. All counts and prefix writes stay on the device; the host
+// only supplies conservative launch capacities.
+static sycl::event build_swiglu_tile_prefixes(
+        sycl::queue & q, const int32_t * expert_offsets_device, int n_as,
+        int32_t * small_tile_prefix_device, int32_t * large_tile_prefix_device,
+        const sycl::event & route_ready) {
+    return q.submit([&](sycl::handler & h) {
+        h.depends_on(route_ready);
+        h.single_task([=]() {
+            int32_t small_total = 0;
+            int32_t large_total = 0;
+            int expert = 0;
+            small_tile_prefix_device[0] = 0;
+            large_tile_prefix_device[0] = 0;
+
+            // Match run_grouped_swiglu() exactly: each group contains the next
+            // MAX_EXPERTS *active* experts in increasing expert-ID order. Empty
+            // experts do not consume a group slot, but their prefix entries still
+            // need to be written so the tile kernel can binary-search by expert.
+            while (expert < n_as) {
+                const int group_begin = expert;
+                int active_experts = 0;
+                int active_ids[MAX_EXPERTS];
+                int64_t group_rows = 0;
+
+                while (expert < n_as && active_experts < MAX_EXPERTS) {
+                    const int e = expert++;
+                    const int32_t first = expert_offsets_device[e];
+                    const int32_t last = expert_offsets_device[e + 1];
+                    if (last > first) {
+                        active_ids[active_experts++] = e;
+                        group_rows += (int64_t) last - (int64_t) first;
+                    }
+                }
+
+                const bool use_small = active_experts == 0 || group_rows / active_experts < 96;
+                int active_index = 0;
+                for (int e = group_begin; e < expert; ++e) {
+                    if (active_index < active_experts && active_ids[active_index] == e) {
+                        const int32_t rows = expert_offsets_device[e + 1] - expert_offsets_device[e];
+                        if (use_small) {
+                            small_total += (rows + small_config::BM - 1) / small_config::BM;
+                        } else {
+                            large_total += (rows + large_config::BM - 1) / large_config::BM;
+                        }
+                        ++active_index;
+                    }
+                    small_tile_prefix_device[e + 1] = small_total;
+                    large_tile_prefix_device[e + 1] = large_total;
+                }
+            }
+        });
+    });
+}
+
 template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED>
 static sycl::event launch_swiglu_variant(
         sycl::queue & q, const tile_desc * tiles,
@@ -2340,9 +2396,10 @@ static bool validate_async_gemm_output_against_sync(
     return true;
 }
 
-// Async-offset variant for separate gate/up tensors. The original host scheduler above
-// remains the default; this path reads back only compact expert boundaries and keeps
-// route mappings and activation gathering on the GPU.
+// Device-offset variant for separate gate/up tensors. It is enabled by default for
+// supported shapes; GGML_SYCL_MOE_GLU_ASYNC_OFFSETS=0 selects the host scheduler.
+// Expert offsets, BM64/BM128 prefixes, activation staging, and output scratch remain
+// on device; the normal path performs no host expert-boundary readback or descriptor upload.
 template <typename T>
 static bool run_grouped_swiglu_device_offsets(
         ggml_type src0_type, bool reordered,
@@ -2352,80 +2409,31 @@ static bool run_grouped_swiglu_device_offsets(
         const mmid_row_mapping * row_mapping, float * dst, const int32_t * expert_offsets_device,
         int n_as, int64_t M, int64_t K, int64_t total_rows,
         const sycl::event & route_ready, sycl::event * gemm_done,
+        const ggml_sycl_moe_scratch_view * scratch,
         ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    const uint64_t elements64 = (uint64_t) total_rows * (uint64_t) K;
-    if (elements64 > SIZE_MAX / sizeof(T) || expert_offsets_device == nullptr ||
+    if ((uint64_t) total_rows > SIZE_MAX / (uint64_t) K / sizeof(T) || expert_offsets_device == nullptr ||
         row_mapping == nullptr || src1_original == nullptr || src1_nb1 == 0 || src1_nb2 == 0 ||
-        src1_ne1 <= 0 || src1_ne2 <= 0 || gemm_done == nullptr) {
+        src1_ne1 <= 0 || src1_ne2 <= 0 || gemm_done == nullptr || scratch == nullptr ||
+        scratch->packed_activations == nullptr || scratch->small_tile_prefix == nullptr ||
+        scratch->large_tile_prefix == nullptr || scratch->dst != dst) {
         return false;
     }
-    const size_t elements = (size_t) elements64;
-    ggml_sycl_pool_alloc<T> packed_x(pool, elements);
-    if (packed_x.get() == nullptr) return false;
-
+    T * packed = static_cast<T *>(scratch->packed_activations);
     sycl::queue & q = *stream;
-    T * packed = packed_x.get();
     const int32_t * offsets = expert_offsets_device;
     const mmid_row_mapping * mapping = row_mapping;
     const size_t pack_wg = std::min<size_t>((size_t) K,
         q.get_device().get_info<sycl::info::device::max_work_group_size>());
-    if (pack_wg == 0) return false;
-
-    // Copy back only expert boundaries, not route IDs, mappings, or activations.
-    // The transfer is explicitly ordered after the GPU counting-sort completion.
-    std::vector<int32_t> host_offsets((size_t) n_as + 1);
-    sycl::event offsets_readback = q.submit([&](sycl::handler & h) {
-        h.depends_on(route_ready);
-        h.memcpy(host_offsets.data(), offsets, host_offsets.size() * sizeof(int32_t));
-    });
-    offsets_readback.wait();
-
-    if (host_offsets[0] != 0 || host_offsets[n_as] < 0 || host_offsets[n_as] > total_rows) return false;
-    for (int e = 0; e < n_as; ++e) {
-        if (host_offsets[(size_t) e + 1] < host_offsets[(size_t) e]) return false;
+    const size_t small_capacity64 = (size_t) n_as + ((size_t) total_rows + small_config::BM - 1) / small_config::BM;
+    const size_t large_capacity64 = (size_t) n_as + ((size_t) total_rows + large_config::BM - 1) / large_config::BM;
+    if (pack_wg == 0 || small_capacity64 > (size_t) INT_MAX || large_capacity64 > (size_t) INT_MAX) {
+        return false;
     }
-    std::vector<tile_desc> small_tiles;
-    std::vector<tile_desc> large_tiles;
-    int64_t e = 0;
-    while (e < n_as) {
-        group gp{};
-        while (e < n_as && gp.n < MAX_EXPERTS) {
-            const int32_t first = host_offsets[(size_t) e];
-            const int32_t last = host_offsets[(size_t) e + 1];
-            if (last < first) return false;
-            if (last > first) {
-                gp.expert[gp.n] = (int32_t) e;
-                gp.off[gp.n] = first;
-                gp.off[gp.n + 1] = last;
-                ++gp.n;
-            }
-            ++e;
-        }
-        if (gp.n == 0) continue;
-        const int64_t avg_rows = ((int64_t) gp.off[gp.n] - gp.off[0]) / gp.n;
-        if (avg_rows < 96) append_tiles<small_config>(gp, small_tiles);
-        else                append_tiles<large_config>(gp, large_tiles);
-    }
+    const int small_capacity = (int) small_capacity64;
+    const int large_capacity = (int) large_capacity64;
 
-    const size_t n_small_tiles = small_tiles.size();
-    const size_t n_large_tiles = large_tiles.size();
-    if (n_small_tiles + n_large_tiles == 0) {
-        *gemm_done = route_ready;
-        return true;
-    }
-    if (n_small_tiles > (size_t) INT_MAX || n_large_tiles > (size_t) INT_MAX ||
-        n_small_tiles > SIZE_MAX - n_large_tiles) return false;
-
-    std::vector<tile_desc> tiles;
-    tiles.reserve(n_small_tiles + n_large_tiles);
-    tiles.insert(tiles.end(), small_tiles.begin(), small_tiles.end());
-    tiles.insert(tiles.end(), large_tiles.begin(), large_tiles.end());
-    ggml_sycl_pool_alloc<tile_desc> tiles_dev(pool, tiles.size());
-    if (tiles_dev.get() == nullptr) return false;
-
-    // Keep the route sort and activation gather on the GPU. The only host readback
-    // is the compact (n_experts + 1) boundary array required by the original exact-
-    // sized host tile scheduler. This avoids reading route IDs or row mappings back.
+    // Stage the routed rows into compact F16/BF16 storage. The row mapping and
+    // source activation addressing stay on the GPU; this kernel has no host wait.
     sycl::event pack_event = q.submit([&](sycl::handler & h) {
         h.depends_on(route_ready);
         sycl::local_accessor<int32_t, 1> route_info(sycl::range<1>(3), h);
@@ -2455,72 +2463,75 @@ static bool run_grouped_swiglu_device_offsets(
             });
     });
 
-    sycl::event descriptor_upload = q.submit([&](sycl::handler & h) {
-        h.memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc));
-    });
-    // The host descriptor vector is temporary; finish its upload before returning.
-    descriptor_upload.wait();
-    if (fg_async_io_validation_enabled()) {
-        // The pack event is the exact producer dependency used by the XMX kernels.
-        // Waiting here is intentional in validation mode and does not affect normal runs.
-        pack_event.wait();
-        const size_t valid_rows = (size_t) host_offsets[n_as];
-        if (total_rows % src1_ne2 != 0 ||
-            !validate_async_activation_pack(src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
-                                            total_rows / src1_ne2, mapping, packed, valid_rows, K, q)) {
-            return false;
-        }
+    const sycl::event tile_prefix_ready = build_swiglu_tile_prefixes(
+        q, offsets, n_as, scratch->small_tile_prefix, scratch->large_tile_prefix, route_ready);
+
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] device tile scheduler: bounded capacities small=%d (BM=64) "
+                      "large=%d (BM=128); prefixes generated on device\n",
+                      small_capacity, large_capacity);
     }
 
-    const sycl::event ready = q.submit([&](sycl::handler & h) {
-        h.depends_on(pack_event);
+    const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    const sycl::event small_done = q5
+        ? launch_layout_swiglu_device_offsets<small_config, T, true>(
+            q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+            gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+            pack_event, tile_prefix_ready)
+        : launch_layout_swiglu_device_offsets<small_config, T, false>(
+            q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+            gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+            pack_event, tile_prefix_ready);
+    const sycl::event large_done = q5
+        ? launch_layout_swiglu_device_offsets<large_config, T, true>(
+            q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+            gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+            pack_event, tile_prefix_ready)
+        : launch_layout_swiglu_device_offsets<large_config, T, false>(
+            q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+            gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+            pack_event, tile_prefix_ready);
+    *gemm_done = q.submit([&](sycl::handler & h) {
+        h.depends_on(small_done);
+        h.depends_on(large_done);
         h.single_task([=]() {});
     });
 
-    const bool q5 = src0_type == GGML_TYPE_Q5_K;
-    sycl::event small_done;
-    sycl::event large_done;
-    if (n_small_tiles != 0) {
-        small_done = q5
-            ? launch_layout_swiglu<small_config, T, true>(q, tiles_dev.get(),
-                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
-                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &ready)
-            : launch_layout_swiglu<small_config, T, false>(q, tiles_dev.get(),
-                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
-                packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &ready);
-    }
-    if (n_large_tiles != 0) {
-        const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
-        large_done = q5
-            ? launch_layout_swiglu<large_config, T, true>(q, large_begin,
-                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
-                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &ready)
-            : launch_layout_swiglu<large_config, T, false>(q, large_begin,
-                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
-                packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &ready);
-    }
-    if (n_small_tiles != 0 && n_large_tiles != 0) {
-        *gemm_done = q.submit([&](sycl::handler & h) {
-            h.depends_on(small_done);
-            h.depends_on(large_done);
-            h.single_task([=]() {});
+    if (fg_async_io_validation_enabled() || fg_async_gemm_validation_enabled()) {
+        // Explicit validation modes may read back the small offsets array. The production
+        // scheduling path above never transfers expert boundaries to the host.
+        std::vector<int32_t> host_offsets((size_t) n_as + 1);
+        sycl::event offsets_readback = q.submit([&](sycl::handler & h) {
+            h.depends_on(route_ready);
+            h.memcpy(host_offsets.data(), offsets, host_offsets.size() * sizeof(int32_t));
         });
-    } else {
-        *gemm_done = n_small_tiles != 0 ? small_done : large_done;
-    }
-    if (fg_async_wait_gemm_enabled()) {
-        gemm_done->wait_and_throw();
-        GGML_LOG_INFO("[SYCL][MOE-GLU][LIFETIME] GEMM completion fence passed\n");
-    }
-    if (fg_async_gemm_validation_enabled()) {
-        gemm_done->wait_and_throw();
-        if (!validate_async_gemm_output_against_sync<T>(
-                src0_type, reordered,
-                gate_base, gate_expert_stride, gate_blocks,
-                up_base, up_expert_stride, up_blocks,
-                packed, dst, (size_t) host_offsets[n_as], M, K, host_offsets, n_as,
-                pool, stream)) {
-            return false;
+        offsets_readback.wait_and_throw();
+        if (host_offsets[0] != 0 || host_offsets[n_as] < 0 || host_offsets[n_as] > total_rows) return false;
+        for (int e = 0; e < n_as; ++e) {
+            if (host_offsets[(size_t) e + 1] < host_offsets[(size_t) e]) return false;
+        }
+        if (fg_async_io_validation_enabled()) {
+            pack_event.wait_and_throw();
+            if (!validate_async_activation_pack(src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
+                                                total_rows / src1_ne2, mapping, packed,
+                                                (size_t) host_offsets[n_as], K, q)) {
+                return false;
+            }
+        }
+        if (fg_async_gemm_validation_enabled()) {
+            gemm_done->wait_and_throw();
+            if (!validate_async_gemm_output_against_sync<T>(
+                    src0_type, reordered,
+                    gate_base, gate_expert_stride, gate_blocks,
+                    up_base, up_expert_stride, up_blocks,
+                    packed, dst, (size_t) host_offsets[n_as], M, K, host_offsets, n_as,
+                    pool, stream)) {
+                return false;
+            }
         }
     }
     return true;
@@ -2886,8 +2897,27 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
 #endif
 }
 
-// Device-offset variant for separate gate/up SwiGLU. Only the compact expert-boundary
-// array is read back; the full route mapping and activation gather remain device-resident.
+// Keep graph preflight and the execution wrapper on exactly the same runtime
+// gates. In particular, do not record a graph for a precision combination that
+// would make the operator fall back to the host-scheduled grouped GEMM path.
+bool ggml_sycl_xmxg_q4k_q5k_swiglu_separate_device_offsets_available(
+        ggml_type src0_type, int32_t src1_prec, dpct::queue_ptr stream) {
+    if (!stream || !fg_xmxg::enabled() ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+        return false;
+    }
+#if defined(GGML_SYCL_XMX_AOT_SG) && GGML_SYCL_XMX_AOT_SG != 8
+    return false;
+#else
+    const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
+    return combo == 4 || combo == 7;
+#endif
+}
+
+// Device-offset variant for separate gate/up SwiGLU. Expert offsets and BM64/BM128
+// tile prefixes remain device-resident; no host boundary readback or descriptor upload.
 bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
         ggml_type src0_type, bool reordered,
         const void * gate_base, size_t gate_expert_stride,
@@ -2896,14 +2926,14 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
         const mmid_row_mapping * row_mapping, int32_t src1_prec, float * dst,
         const int32_t * expert_offsets_device, int64_t n_as, int64_t M, int64_t K,
         int64_t total_rows, const sycl::event & route_ready, sycl::event * gemm_done,
+        const ggml_sycl_moe_scratch_view * scratch,
         ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
-        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+    if (!ggml_sycl_xmxg_q4k_q5k_swiglu_separate_device_offsets_available(
+            src0_type, src1_prec, stream)) {
         return false;
     }
     if (gate_base == nullptr || up_base == nullptr || src1_original == nullptr || row_mapping == nullptr ||
-        dst == nullptr || expert_offsets_device == nullptr || gemm_done == nullptr ||
+        dst == nullptr || expert_offsets_device == nullptr || gemm_done == nullptr || scratch == nullptr ||
         src1_nb1 == 0 || src1_nb2 == 0 || src1_ne1 <= 0 || src1_ne2 <= 0 || n_as <= 0 || n_as > INT32_MAX ||
         M <= 0 || M % 128 != 0 || M > INT32_MAX || K <= 0 || K % QK_K != 0 || K > INT32_MAX ||
         total_rows <= 0 || total_rows > INT32_MAX || gate_expert_stride == 0 || up_expert_stride == 0 || !stream) {
@@ -2913,7 +2943,6 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
     return false;
 #else
     const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
-    if (combo != 4 && combo != 7) return false;
 
     const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
     if (gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
@@ -2930,14 +2959,14 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
             src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
             up_base, up_expert_stride, up_blocks, src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
             row_mapping, dst, expert_offsets_device,
-            (int) n_as, M, K, total_rows, route_ready, gemm_done, pool, stream);
+            (int) n_as, M, K, total_rows, route_ready, gemm_done, scratch, pool, stream);
     }
     using bf16 = sycl::ext::oneapi::bfloat16;
     return fg_xmxg::run_grouped_swiglu_device_offsets<bf16>(
         src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
         up_base, up_expert_stride, up_blocks, src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
         row_mapping, dst, expert_offsets_device,
-        (int) n_as, M, K, total_rows, route_ready, gemm_done, pool, stream);
+        (int) n_as, M, K, total_rows, route_ready, gemm_done, scratch, pool, stream);
 #endif
 }
 

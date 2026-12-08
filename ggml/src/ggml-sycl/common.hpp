@@ -440,6 +440,20 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+// Scratch used by the device-resident grouped MoE scheduler. The graph path
+// supplies graph-owned USM pointers; the non-graph path supplies pool-backed
+// pointers with the same layout.
+struct ggml_sycl_moe_scratch_view {
+    mmid_row_mapping * row_mapping = nullptr;
+    int32_t * route_row_by_pair = nullptr;
+    float * dst = nullptr;
+    int32_t * sort_counts = nullptr;
+    int32_t * expert_offsets = nullptr;
+    int32_t * small_tile_prefix = nullptr;
+    int32_t * large_tile_prefix = nullptr;
+    void * packed_activations = nullptr;
+};
+
 struct ggml_sycl_gg_tile {
     int32_t expert;
     int32_t n0;
@@ -449,6 +463,20 @@ struct ggml_sycl_gg_tile {
 namespace sycl_ex = sycl::ext::oneapi::experimental;
 
 #ifdef GGML_SYCL_GRAPH
+struct ggml_sycl_moe_graph_scratch {
+    ggml_sycl_moe_scratch_view view;
+    size_t row_capacity = 0;
+    size_t output_capacity = 0;
+    size_t sort_count_capacity = 0;
+    size_t expert_capacity = 0;
+    size_t packed_activation_bytes = 0;
+    queue_ptr queue = nullptr;
+    bool queue_valid = false;
+
+    void clear();
+    ~ggml_sycl_moe_graph_scratch();
+};
+
 struct ggml_sycl_graph {
     // src data/ne/nb are kept next to the node copy: the scheduler can hand back the same src
     // pointer with different contents or shape, see https://github.com/ggml-org/llama.cpp/pull/21736
@@ -459,6 +487,9 @@ struct ggml_sycl_graph {
         size_t      node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
 
+    // Declared before exec_graph so the executable graph is destroyed before
+    // the USM buffers captured by its commands.
+    ggml_sycl_moe_graph_scratch moe_scratch;
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
