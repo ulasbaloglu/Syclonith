@@ -2070,10 +2070,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // The PLE table in RAM: read once now, in order, with O_DIRECT into anonymous memory at its mapped address
     // (llama_mmap::make_resident), so that a prefill's rows no longer wait on the page cache or the disk (rows read at
     // random through MADV_WILLNEED: GPU idle 2.3 - 3.6 s per ubatch where the page cache held ~10 of its 35.8 GiB).
-    // LLAMA_PLE_RAM=1 forces it, 0 refuses it; by default, only if the table fits beside every other weight in host
-    // memory (the experts first: the arena or their registration measures its room later, after this) with twice the
-    // arena's margin (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096: one for what comes between this and the arena's decision, the
-    // draft and the context, one for after it). Never in part: its rows are hashed, so a part in RAM serves as many
+    // LLAMA_PLE_RAM=1 forces it, 0 refuses it; disabled by default. The host-memory fit calculation below is
+    // retained for diagnostics. Full residency can reserve several GiB without improving measured performance;
+    // lazy mmap and selective row prefetch remain available when this optimisation is disabled.
+    // Never in part: its rows are hashed, so a part in RAM serves as many
     // reads as the same bytes of page cache would. Else the rows stay mapped and prefetched as before
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && per_layer_tok_embd->data) {
         const size_t ple = ggml_nbytes(per_layer_tok_embd);
@@ -2099,7 +2099,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const bool fits = room != SIZE_MAX && host + ple + 2 * margin <= room;
         const char * env = getenv("LLAMA_PLE_RAM");
         env = env && *env ? env : nullptr;   // set but empty: the default
-        const bool on = env ? atoi(env) != 0 : fits;
+        const bool on = env ? atoi(env) != 0 : false;
         const double mib = 1024.0 * 1024.0;
         LLAMA_LOG_INFO("%s: PLE table in RAM: %s (%s; table %.0f MiB, other host weights %.0f MiB, margin 2 x %.0f MiB, "
                        "room %.0f MiB)\n", __func__, on ? "yes" : "no", env ? "LLAMA_PLE_RAM" : fits ? "fits" : "does not fit",
