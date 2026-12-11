@@ -78,6 +78,7 @@
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
+#include "ggml-sycl/qsa-select.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
 #include "ggml-sycl/conv2d-transpose.hpp"
@@ -161,7 +162,8 @@ int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
 
 #if GGML_SYCL_DNNL
-// ask oneDNN which matmul it picks for a small f16 problem
+// Ask oneDNN which implementation it selects for an f16 matmul. This capability
+// is also used by the f32 fallback, so keep it separate from the BF16 probe.
 static bool ggml_sycl_dnnl_detect_optimized_gemm(int device) {
     using dt = dnnl::memory::data_type;
 
@@ -184,16 +186,57 @@ static bool ggml_sycl_dnnl_detect_optimized_gemm(int device) {
             return true;
         }
 
-        GGML_LOG_WARN("%s: oneDNN has no optimized matmul for device %d (picks %s), using SYCL kernels\n",
+        GGML_LOG_WARN("%s: oneDNN has no optimized FP16 matmul for device %d (picks %s),\n"
+                      "using SYCL/oneMKL paths where applicable\n",
                       __func__, device, impl.c_str());
     } catch (const std::exception & e) {
-        GGML_LOG_WARN("%s: oneDNN matmul probe failed on device %d (%s), using SYCL kernels\n",
+        GGML_LOG_WARN("%s: FP16 oneDNN matmul probe failed on device %d (%s)\n",
                       __func__, device, e.what());
     }
 
     return false;
 }
-#endif
+
+#if defined(GGML_SYCL_HAS_BF16)
+// BF16 is dispatched independently: FP16 support is not a reliable proxy for
+// the BF16 primitive implementation selected by oneDNN.
+static bool ggml_sycl_dnnl_detect_optimized_bf16_gemm(int device) {
+    using dt = dnnl::memory::data_type;
+
+    try {
+        const dnnl::memory::dims dims    = { 1, 64, 64 };
+        const dnnl::memory::dims strides = { 64 * 64, 64, 1 };
+
+        dnnl::primitive_attr attr;
+        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+
+        const auto & q   = dpct::dev_mgr::instance().get_device(device).default_queue();
+        const auto   eng = dnnl::sycl_interop::make_engine(q.get_device(), q.get_context());
+        const auto   pd  = dnnl::matmul::primitive_desc(eng,
+                                                        dnnl::memory::desc(dims, dt::bf16, strides),
+                                                        dnnl::memory::desc(dims, dt::bf16, strides),
+                                                        dnnl::memory::desc(dims, dt::f32, strides), attr);
+
+        const std::string impl = pd.impl_info_str();
+        if (impl.find("ref") == std::string::npos) {
+            GGML_LOG_INFO("%s: oneDNN BF16 matmul device %d selects %s\n",
+                          __func__, device, impl.c_str());
+            return true;
+        }
+
+        GGML_LOG_WARN("%s: oneDNN has no optimized BF16 matmul for device %d (picks %s);\n"
+                      "BF16 weights will use the non-BF16 oneDNN/SYCL fallback\n",
+                      __func__, device, impl.c_str());
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("%s: BF16 oneDNN matmul probe failed on device %d (%s);\n"
+                      "BF16 weights will use the non-BF16 oneDNN/SYCL fallback\n",
+                      __func__, device, e.what());
+    }
+
+    return false;
+}
+#endif // GGML_SYCL_HAS_BF16
+#endif // GGML_SYCL_DNNL
 
 static ggml_sycl_device_info ggml_sycl_init() {
     GGML_SYCL_DEBUG("[SYCL] call ggml_sycl_init\n");
@@ -255,6 +298,10 @@ static ggml_sycl_device_info ggml_sycl_init() {
         info.devices[i].opt_feature.reorder = device.ext_oneapi_architecture_is(syclex::arch_category::intel_gpu);
 #if GGML_SYCL_DNNL
         info.devices[i].opt_feature.onednn_optimized_gemm = ggml_sycl_dnnl_detect_optimized_gemm(i);
+#if defined(GGML_SYCL_HAS_BF16)
+        info.devices[i].opt_feature.onednn_optimized_bf16_gemm =
+            ggml_sycl_dnnl_detect_optimized_bf16_gemm(i);
+#endif
 #endif
         info.devices[i].smpbo = prop.get_local_mem_size();
         info.devices[i].warp_size = WARP_SIZE;
@@ -3280,9 +3327,11 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #endif
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
-    // Fast path for bf16 src0
+    // Fast path for BF16 src0. Do not use the FP16 capability probe here:
+    // oneDNN may select a reference implementation for BF16 on a device where
+    // its FP16 matmul is optimized.
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
-        ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
+        ggml_sycl_dnnl_has_optimized_bf16_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1]) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
@@ -5117,14 +5166,48 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
 }
 
 
+// The Qwen4 HC projections use two fixed BF16 matrix-vector shapes. Their up-projection
+// requests F32 activation precision, which the existing BF16 DMMV path cannot honour because
+// it converts activations to F16. Keep this narrowly scoped to the known HC shapes.
+static bool can_use_bf16_hc_f32_matvec(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+#if defined(GGML_SYCL_HAS_BF16)
+    const bool hc_shape = (src0->ne[0] == 8192 && src0->ne[1] == 260) ||
+                          (src0->ne[0] == 256  && src0->ne[1] == 8192);
+    return src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && hc_shape &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[1] == 1 && src1->ne[2] == 1 &&
+           src1->ne[3] == 1 && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+           !ggml_sycl_src1_f16_ok(dst);
+#else
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     // The F16/BF16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
     // a multiple of 2*DMMV_X. Quantized types use block-structured kernels that only
     // need ne[0] % DMMV_X == 0.
     const int64_t dmmv_x_required = (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) ?
                                     2*GGML_SYCL_DMMV_X : GGML_SYCL_DMMV_X;
-    return ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1;
+    const bool shape_ok = ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 &&
+                          dst->type == GGML_TYPE_F32 && src0->ne[0] % dmmv_x_required == 0 &&
+                          src1->ne[1] == 1;
+    if (!shape_ok) {
+        return false;
+    }
+
+#ifdef GGML_SYCL_F16
+    // Most DMMV kernels rely on converting the activation to F16. BF16 HC matvecs
+    // with an explicit F32 precision request instead use the direct F32-accumulating
+    // kernel in dmmv.cpp.
+    if (!ggml_sycl_src1_f16_ok(dst)) {
+        return can_use_bf16_hc_f32_matvec(src0, src1, dst);
+    }
+#endif
+    return true;
 }
 
 // reordered weights of the types in ggml_sycl_xmx_supports_type() take the XMX kernel for wider batches
@@ -5201,11 +5284,6 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
-#ifdef GGML_SYCL_F16
-    // dmmv may convert src1 to f16 in this build [TAG_GGML_PREC]
-    use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
-#endif
-
     bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
 
     bool use_mul_mat_q = can_use_mul_mat_q(src0, src1, dst);
@@ -5828,7 +5906,11 @@ static bool mmid_gpu_counting_sort_rows(
         int64_t n_routed_rows, mmid_row_mapping * row_mapping,
         std::vector<int64_t> & expert_counts,
         std::vector<int64_t> & expert_row_offsets,
-        sycl::queue & q, ggml_sycl_pool & pool) {
+        sycl::queue & q, ggml_sycl_pool & pool,
+        int32_t * device_block_counts = nullptr,
+        int32_t * device_expert_offsets = nullptr,
+        sycl::event * scatter_event_out = nullptr,
+        int32_t * route_row_by_pair = nullptr) {
     if (ids == nullptr || ids->data == nullptr || row_mapping == nullptr || ids->type != GGML_TYPE_I32 ||
         n_ids <= 0 || n_ids > INT32_MAX || n_as <= 0 || n_tokens <= 0 || n_tokens > INT32_MAX ||
         n_routed_rows <= 0 || n_routed_rows > INT32_MAX || n_as > INT32_MAX ||
@@ -5866,18 +5948,32 @@ static bool mmid_gpu_counting_sort_rows(
         return false;
     }
 
+    const bool retain_device_scratch = device_block_counts != nullptr ||
+        device_expert_offsets != nullptr || scatter_event_out != nullptr || route_row_by_pair != nullptr;
+    if (retain_device_scratch && (device_block_counts == nullptr ||
+                                  device_expert_offsets == nullptr || scatter_event_out == nullptr ||
+                                  route_row_by_pair == nullptr)) {
+        return false;
+    }
+
     const size_t hist_items = (size_t) n_blocks * (size_t) n_as;
-    ggml_sycl_pool_alloc<int32_t> block_counts(pool, hist_items + (size_t) n_blocks);
-    ggml_sycl_pool_alloc<int32_t> expert_offsets(pool, (size_t) n_as + 1);
-    if (block_counts.get() == nullptr || expert_offsets.get() == nullptr) {
+    ggml_sycl_pool_alloc<int32_t> local_block_counts;
+    ggml_sycl_pool_alloc<int32_t> local_expert_offsets;
+    int32_t * counts = device_block_counts;
+    int32_t * offsets = device_expert_offsets;
+    if (counts == nullptr) {
+        counts = local_block_counts.alloc(pool, hist_items + (size_t) n_blocks);
+    }
+    if (offsets == nullptr) {
+        offsets = local_expert_offsets.alloc(pool, (size_t) n_as + 1);
+    }
+    if (counts == nullptr || offsets == nullptr) {
         return false;
     }
 
     const char * ids_data = (const char *) ids->data;
     const size_t ids_nb0 = ids->nb[0];
     const size_t ids_nb1 = ids->nb[1];
-    int32_t * counts = block_counts.get();
-    int32_t * offsets = expert_offsets.get();
     const int64_t total_hist_items = n_blocks * n_as;
 
     // The engine builds a compile-time EPL kernel variant so each lane's
@@ -5942,7 +6038,7 @@ static bool mmid_gpu_counting_sort_rows(
                     for (int64_t block = 0; block < n_blocks; ++block) {
                         invalid += counts[(size_t) total_hist_items + (size_t) block];
                     }
-                    if (invalid != 0) {
+                    if (invalid != 0 && !retain_device_scratch) {
                         offsets[n_as] = -1;
                     } else {
                         int32_t total_rows = 0;
@@ -6001,6 +6097,19 @@ static bool mmid_gpu_counting_sort_rows(
                 }
                 sycl::group_barrier(item.get_group());
 
+                // Mark only skipped/invalid slots as unmapped. Valid slots receive their
+                // compact row index exactly once in the expert-owned loop below.
+                if (route_row_by_pair != nullptr) {
+                    for (size_t i = lane; i < block_pairs; i += lanes) {
+                        const int32_t id = staged_ids[i];
+                        if (id < 0 || id >= n_as) {
+                            const size_t token = (size_t) token_begin + i / (size_t) n_ids;
+                            const size_t slot = i % (size_t) n_ids;
+                            route_row_by_pair[token * (size_t) n_ids + slot] = -1;
+                        }
+                    }
+                }
+
                 if (offsets[n_as] < 0) {
                     return;
                 }
@@ -6020,14 +6129,28 @@ static bool mmid_gpu_counting_sort_rows(
                     for (size_t j = 0; j < experts_per_lane; ++j) {
                         const int64_t expert = (int64_t) lane + (int64_t) j * (int64_t) lanes;
                         if (expert < n_as && id == expert) {
-                            mapping[row[j]].i1 = (int32_t) (i % (size_t) n_ids);
-                            mapping[row[j]].i2 = (int32_t) (token_begin + (int64_t) (i / (size_t) n_ids));
+                            const int32_t compact_row = row[j];
+                            const size_t slot = i % (size_t) n_ids;
+                            const size_t token = (size_t) token_begin + i / (size_t) n_ids;
+                            mapping[compact_row].i1 = (int32_t) slot;
+                            mapping[compact_row].i2 = (int32_t) token;
+                            if (route_row_by_pair != nullptr) {
+                                route_row_by_pair[token * (size_t) n_ids + slot] = compact_row;
+                            }
                             ++row[j];
                         }
                     }
                 }
             });
     });
+
+    // Async-offset callers retain the small prefix array and scratch buffers and
+    // consume them directly from later kernels. The host-scheduled fallback below
+    // remains available and deliberately unchanged.
+    if (retain_device_scratch) {
+        *scatter_event_out = scatter_event;
+        return true;
+    }
 
     // Read back only the compact expert boundaries needed by the existing host
     // grouped-GEMM dispatcher. Route IDs and the per-row mapping stay on device.
@@ -6049,22 +6172,194 @@ static bool mmid_gpu_counting_sort_rows(
     return expert_row_offsets.back() >= 0 && expert_row_offsets.back() <= n_routed_rows;
 }
 
-// Zero output rows corresponding to -1 route slots. This is the device-side
+// Validate the retained device route buffers against a straightforward CPU reference.
+// The checker is intentionally outside the timed path and is used to distinguish routing
+// corruption from later activation packing, XMX execution, or output-scatter issues.
+static bool mmid_validate_gpu_route_map(
+        const ggml_tensor * ids, int64_t n_ids, int64_t n_as, int64_t n_tokens, int64_t n_routed_rows,
+        const mmid_row_mapping * device_mapping, const int32_t * device_offsets,
+        const int32_t * device_route_row_by_pair, sycl::queue & q) {
+    if (ids == nullptr || ids->data == nullptr || device_mapping == nullptr || device_offsets == nullptr ||
+        device_route_row_by_pair == nullptr || n_ids <= 0 || n_as <= 0 || n_tokens <= 0 || ids->nb[1] == 0 ||
+        n_ids > INT64_MAX / n_tokens || n_routed_rows != n_ids * n_tokens ||
+        (uint64_t) n_ids > SIZE_MAX / sizeof(int32_t) || ids->nb[0] != sizeof(int32_t) ||
+        ids->nb[1] < (size_t) n_ids * sizeof(int32_t)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid arguments for route-map validation\n");
+        return false;
+    }
+    if ((uint64_t) (n_tokens - 1) > SIZE_MAX / ids->nb[1] ||
+        (uint64_t) n_ids > SIZE_MAX / sizeof(int32_t) ||
+        (uint64_t) (n_as + 1) > SIZE_MAX / sizeof(int32_t) ||
+        (uint64_t) n_routed_rows > SIZE_MAX / sizeof(mmid_row_mapping)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] route-map validation size overflow\n");
+        return false;
+    }
+    const size_t last_token_offset = (size_t) (n_tokens - 1) * ids->nb[1];
+    const size_t row_bytes = (size_t) n_ids * sizeof(int32_t);
+    if (row_bytes > SIZE_MAX - last_token_offset) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] route ID span overflow\n");
+        return false;
+    }
+
+    // Wait for the counting-sort scatter before reading any of its output buffers.
+    // The queue is the backend's in-order queue, so each subsequent readback is ordered.
+    std::vector<uint8_t> ids_host((size_t) (last_token_offset + row_bytes));
+    std::vector<int32_t> offsets_host((size_t) n_as + 1);
+    std::vector<mmid_row_mapping> mapping_host((size_t) n_routed_rows);
+    std::vector<int32_t> inverse_host((size_t) n_routed_rows);
+    q.memcpy(ids_host.data(), ids->data, ids_host.size()).wait();
+    q.memcpy(offsets_host.data(), device_offsets, offsets_host.size() * sizeof(int32_t)).wait();
+    q.memcpy(mapping_host.data(), device_mapping, mapping_host.size() * sizeof(mmid_row_mapping)).wait();
+    q.memcpy(inverse_host.data(), device_route_row_by_pair, inverse_host.size() * sizeof(int32_t)).wait();
+
+    std::vector<int32_t> expected_offsets((size_t) n_as + 1, 0);
+    std::vector<mmid_row_mapping> expected_mapping;
+    expected_mapping.reserve((size_t) n_routed_rows);
+    std::vector<int32_t> expected_inverse((size_t) n_routed_rows, -1);
+    for (int64_t expert = 0; expert < n_as; ++expert) {
+        for (int64_t token = 0; token < n_tokens; ++token) {
+            for (int64_t slot = 0; slot < n_ids; ++slot) {
+                const size_t pair = (size_t) token * (size_t) n_ids + (size_t) slot;
+                const int32_t id = *reinterpret_cast<const int32_t *>(
+                    ids_host.data() + (size_t) token * ids->nb[1] + (size_t) slot * ids->nb[0]);
+                if (id == -1) {
+                    continue;
+                }
+                if (id < 0 || id >= n_as) {
+                    GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid route id=%d at token=%lld slot=%lld\n",
+                                  id, (long long) token, (long long) slot);
+                    return false;
+                }
+                if (id == expert) {
+                    const int32_t row = (int32_t) expected_mapping.size();
+                    expected_mapping.push_back({ (int32_t) slot, (int32_t) token });
+                    expected_inverse[pair] = row;
+                }
+            }
+        }
+        expected_offsets[(size_t) expert + 1] = (int32_t) expected_mapping.size();
+    }
+
+    if (expected_mapping.size() > (size_t) n_routed_rows) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] CPU reference produced too many routed rows\n");
+        return false;
+    }
+    for (int64_t i = 0; i <= n_as; ++i) {
+        if (offsets_host[(size_t) i] != expected_offsets[(size_t) i]) {
+            GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] expert offset mismatch at %lld: device=%d cpu=%d\n",
+                          (long long) i, offsets_host[(size_t) i], expected_offsets[(size_t) i]);
+            return false;
+        }
+    }
+    for (size_t row = 0; row < expected_mapping.size(); ++row) {
+        if (mapping_host[row].i1 != expected_mapping[row].i1 ||
+            mapping_host[row].i2 != expected_mapping[row].i2) {
+            GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] row mapping mismatch at row=%zu: "
+                          "device=(%d,%d) cpu=(%d,%d)\n",
+                          row, mapping_host[row].i1, mapping_host[row].i2,
+                          expected_mapping[row].i1, expected_mapping[row].i2);
+            return false;
+        }
+    }
+    for (size_t pair = 0; pair < expected_inverse.size(); ++pair) {
+        if (inverse_host[pair] != expected_inverse[pair]) {
+            GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] inverse route mismatch at pair=%zu: device=%d cpu=%d\n",
+                          pair, inverse_host[pair], expected_inverse[pair]);
+            return false;
+        }
+    }
+
+    GGML_LOG_INFO("[SYCL][MOE-GLU][VALIDATE] GPU routing matches CPU reference: "
+                  "experts=%lld routed_rows=%zu skipped_rows=%lld\n",
+                  (long long) n_as, expected_mapping.size(),
+                  (long long) n_routed_rows - (long long) expected_mapping.size());
+    return true;
+}
+
+// Validate the inverse-map output scatter independently of routing and XMX math.
+// The reference is a CPU copy of the compact expert outputs indexed by the already
+// validated inverse route map. Float values must be copied bit-for-bit to their slot.
+static bool mmid_validate_async_output_scatter(
+        const ggml_tensor * glu, const float * compact, const int32_t * offsets_device,
+        const int32_t * route_row_by_pair, int64_t n_as, int64_t n_ids, int64_t n_tokens,
+        int64_t n_ff, int64_t n_routed_rows, sycl::queue & q) {
+    if (glu == nullptr || glu->data == nullptr || compact == nullptr || offsets_device == nullptr ||
+        route_row_by_pair == nullptr || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+        n_as <= 0 || n_ids <= 0 || n_tokens <= 0 || n_ff <= 0 || n_routed_rows != n_ids * n_tokens ||
+        glu->ne[0] != n_ff || glu->ne[1] != n_ids || glu->ne[2] != n_tokens ||
+        (uint64_t) n_routed_rows > SIZE_MAX / (uint64_t) n_ff / sizeof(float)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid output-scatter validation arguments\n");
+        return false;
+    }
+
+    std::vector<int32_t> offsets_host((size_t) n_as + 1);
+    std::vector<int32_t> inverse_host((size_t) n_routed_rows);
+    q.memcpy(offsets_host.data(), offsets_device, offsets_host.size() * sizeof(int32_t)).wait();
+    q.memcpy(inverse_host.data(), route_row_by_pair, inverse_host.size() * sizeof(int32_t)).wait();
+    if (offsets_host[0] != 0 || offsets_host.back() < 0 || offsets_host.back() > n_routed_rows) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid output-scatter expert offsets\n");
+        return false;
+    }
+    const size_t valid_rows = (size_t) offsets_host.back();
+    if (valid_rows > SIZE_MAX / (size_t) n_ff ||
+        valid_rows * (size_t) n_ff > SIZE_MAX / sizeof(float)) {
+        GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] compact output readback size overflow\n");
+        return false;
+    }
+
+    const size_t compact_elements = valid_rows * (size_t) n_ff;
+    const size_t output_elements = (size_t) n_routed_rows * (size_t) n_ff;
+    std::vector<float> compact_host(compact_elements);
+    std::vector<float> output_host(output_elements);
+    if (compact_elements != 0) {
+        q.memcpy(compact_host.data(), compact, compact_elements * sizeof(float)).wait();
+    }
+    q.memcpy(output_host.data(), glu->data, output_elements * sizeof(float)).wait();
+
+    for (size_t pair = 0; pair < (size_t) n_routed_rows; ++pair) {
+        const int32_t row = inverse_host[pair];
+        if (row < -1 || row >= (int32_t) valid_rows) {
+            GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] invalid inverse row at pair=%zu: row=%d valid_rows=%zu\n",
+                          pair, row, valid_rows);
+            return false;
+        }
+        for (int64_t col = 0; col < n_ff; ++col) {
+            const float expected = row >= 0
+                ? compact_host[(size_t) row * (size_t) n_ff + (size_t) col]
+                : 0.0f;
+            const float actual = output_host[pair * (size_t) n_ff + (size_t) col];
+            if (std::memcmp(&actual, &expected, sizeof(float)) != 0) {
+                const size_t slot = pair % (size_t) n_ids;
+                const size_t token = pair / (size_t) n_ids;
+                GGML_LOG_WARN("[SYCL][MOE-GLU][VALIDATE] output-scatter mismatch at token=%zu slot=%zu col=%lld compact_row=%d\n",
+                              token, slot, (long long) col, row);
+                return false;
+            }
+        }
+    }
+
+    GGML_LOG_INFO("[SYCL][MOE-GLU][VALIDATE] async output scatter matches CPU reference: "
+                  "routed_rows=%lld valid_rows=%zu n_ff=%lld\n",
+                  (long long) n_routed_rows, valid_rows, (long long) n_ff);
+    return true;
+}
+
+// Zero output rows for skipped or invalid route slots. This is the device-side
 // counterpart of the host-built skipped_row_dst list used by the legacy path.
-static void mmid_zero_skipped_rows(
-        const ggml_tensor * ids, char * dst, int64_t n_ids, int64_t n_tokens,
+static sycl::event mmid_zero_skipped_rows(
+        const ggml_tensor * ids, char * dst, int64_t n_ids, int64_t n_as, int64_t n_tokens,
         int64_t ne0, size_t dst_nb1, size_t dst_nb2, sycl::queue & q) {
     const char * ids_data = (const char *) ids->data;
     const size_t ids_nb0 = ids->nb[0];
     const size_t ids_nb1 = ids->nb[1];
     const size_t pairs = (size_t) n_ids * (size_t) n_tokens;
-    q.parallel_for(sycl::range<1>(pairs), [=](sycl::id<1> tid) {
+    return q.parallel_for(sycl::range<1>(pairs), [=](sycl::id<1> tid) {
         const size_t pair = tid[0];
         const int64_t token = (int64_t) (pair / (size_t) n_ids);
         const int64_t slot = (int64_t) (pair % (size_t) n_ids);
         const int32_t expert = *reinterpret_cast<const int32_t *>(
             ids_data + (size_t) token * ids_nb1 + (size_t) slot * ids_nb0);
-        if (expert == -1) {
+        if (expert < 0 || expert >= n_as) {
             float * row = reinterpret_cast<float *>(dst + (size_t) slot * dst_nb1 + (size_t) token * dst_nb2);
             for (int64_t col = 0; col < ne0; ++col) {
                 row[col] = 0.0f;
@@ -6379,7 +6674,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         const size_t zero_nb1 = is_sum ? product_nb1 : nb1;
         const size_t zero_nb2 = is_sum ? product_nb2 : nb2;
         if (use_gpu_mmid_sort) {
-            mmid_zero_skipped_rows(ids, zero_target, n_ids, ids->ne[1], ne0,
+            mmid_zero_skipped_rows(ids, zero_target, n_ids, n_as, ids->ne[1], ne0,
                                    zero_nb1, zero_nb2, *stream);
         } else if (!skipped_row_dst.empty()) {
             ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped(ctx.pool(), skipped_row_dst.size());
@@ -6500,6 +6795,75 @@ catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
+}
+
+static bool ggml_sycl_moe_glu_async_offsets_enabled() {
+    static const bool enabled = [] {
+        // Device-resident async offsets are enabled by default for supported separate
+        // gate/up MoE shapes. Set the environment variable to 0 to use the host scheduler.
+        constexpr bool async_offsets_default = true;
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_OFFSETS");
+        const bool result = value == nullptr ? async_offsets_default : std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_OFFSETS: %d (%s; default ON, set to 0 to disable)\n",
+                      result ? 1 : 0, value == nullptr ? "default" : "environment override");
+        return result;
+    }();
+    return enabled;
+}
+
+// Reuse original token activation rows in the standard grouped XMXG prefill path.
+// Enabled by default; set GGML_SYCL_MOE_GLU_REUSE_ACTIVATIONS=0 to use the legacy
+// expert-expanded routed-row gather path for A/B comparison or troubleshooting.
+static bool ggml_sycl_moe_glu_reuse_activations_enabled() {
+    static const bool enabled = [] {
+        constexpr bool reuse_default = true;
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_REUSE_ACTIVATIONS");
+        const bool result = value == nullptr ? reuse_default : std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_REUSE_ACTIVATIONS: %d (%s; default ON, set to 0 to disable original-activation reuse)\n",
+                      result ? 1 : 0, value == nullptr ? "default" : "environment override");
+        return result;
+    }();
+    return enabled;
+}
+
+// Expensive deterministic checker for the experimental async route pipeline. It compares
+// the device counting-sort outputs with the CPU's stable (token, route-slot) ordering.
+// Enable only while diagnosing correctness: it performs host readbacks and intentionally
+// serializes the route stage before the XMX kernels are launched.
+static bool ggml_sycl_moe_glu_async_route_validation_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE: %d (deterministic route-map validation)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+static bool ggml_sycl_moe_glu_async_io_validation_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_IO");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_IO: %d (activation/output validation)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+// Diagnostic lifetime fence for the async gate-up output scatter. The caller's
+// route maps and compact output scratch are invocation-scoped pool allocations;
+// waiting here keeps them alive until the scatter has consumed them.
+static bool ggml_sycl_moe_glu_async_wait_scatter_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_WAIT_SCATTER");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ASYNC_WAIT_SCATTER: %d (hold route/output scratch through scatter completion)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
 }
 
 static bool ggml_sycl_moe_swiglu_xmxg_enabled() {
@@ -6833,7 +7197,8 @@ static bool ggml_sycl_match_separate_mmid_swiglu(const ggml_cgraph * cgraph, int
 // modifying the destination so the caller can execute the original graph unchanged.
 static bool ggml_sycl_mul_mat_id_swiglu_fused(ggml_backend_sycl_context & ctx,
                                                ggml_tensor * mmid, ggml_tensor * mmid_up,
-                                               ggml_tensor * glu) try {
+                                               ggml_tensor * glu,
+                                               const ggml_sycl_moe_scratch_view * graph_moe_scratch) try {
     auto reject = [&](const char * reason) {
         if (g_ggml_sycl_debug) {
             GGML_LOG_INFO("[SYCL][MOE-GLU] execution fallback: %s (gate=%s up=%s)\n",
@@ -6927,6 +7292,194 @@ static bool ggml_sycl_mul_mat_id_swiglu_fused(ggml_backend_sycl_context & ctx,
     const queue_ptr stream = ctx.stream();
     if (!stream) return reject("missing-SYCL-queue");
 
+    // Experimental, opt-in prefill path for the common separate gate/up graph.
+    // Expert boundaries and tile prefixes stay on the GPU. The graph path supplies
+    // graph-owned scratch so every pointer captured during recording remains valid
+    // for the lifetime of the executable graph; non-graph execution uses the pool.
+    if (separate && ggml_sycl_moe_glu_async_offsets_enabled()) {
+        const uint64_t routed_rows_u64 = (uint64_t) n_routed_rows;
+        const uint64_t experts_u64 = (uint64_t) n_as;
+        const uint64_t tokens_u64 = (uint64_t) n_tokens;
+        const uint64_t k_u64 = (uint64_t) K;
+        const uint64_t ff_u64 = (uint64_t) n_ff;
+        if (k_u64 == 0 || ff_u64 == 0 || experts_u64 == 0 ||
+            routed_rows_u64 > SIZE_MAX / k_u64 / sizeof(sycl::half) ||
+            routed_rows_u64 > SIZE_MAX / ff_u64 / sizeof(float) ||
+            tokens_u64 > SIZE_MAX / experts_u64) {
+            return reject("async-route-scratch-size-overflow");
+        }
+        // Match the sorter’s actual block partition so the async route scratch
+        // scales with histogram blocks, not with every token/expert pair.
+        const size_t local_mem_size = stream->get_device().get_info<sycl::info::device::local_mem_size>();
+        int64_t sort_block_tokens = MMID_GPU_SORT_BLOCK_TOKENS;
+        while (sort_block_tokens > 1 &&
+               (uint64_t) sort_block_tokens * (uint64_t) n_ids * sizeof(int32_t) > local_mem_size / 2) {
+            sort_block_tokens /= 2;
+        }
+        if (sort_block_tokens <= 0 ||
+            (uint64_t) sort_block_tokens * (uint64_t) n_ids * sizeof(int32_t) > local_mem_size) {
+            return reject("async-route-sort-local-memory-limit");
+        }
+        const uint64_t sort_blocks = (tokens_u64 + (uint64_t) sort_block_tokens - 1) /
+                                     (uint64_t) sort_block_tokens;
+        if (sort_blocks > SIZE_MAX / experts_u64 ||
+            sort_blocks * experts_u64 > SIZE_MAX - sort_blocks) {
+            return reject("async-route-scratch-size-overflow");
+        }
+        const size_t sort_count_elements = (size_t) (sort_blocks * experts_u64 + sort_blocks);
+        const size_t packed_bytes = (size_t) routed_rows_u64 * (size_t) K * sizeof(sycl::half);
+        const size_t output_elements = (size_t) routed_rows_u64 * (size_t) n_ff;
+        if (sort_count_elements > SIZE_MAX / sizeof(int32_t) ||
+            (size_t) n_as == SIZE_MAX ||
+            packed_bytes == 0 || output_elements == 0) {
+            return reject("async-route-scratch-size-overflow");
+        }
+
+        if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+            ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+            opt_for_reorder_id(&ctx, const_cast<ggml_tensor *>(src0));
+            opt_for_reorder_id(&ctx, const_cast<ggml_tensor *>(src0_up));
+        }
+        const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const auto * src0_up_extra = static_cast<const ggml_tensor_extra_gpu *>(src0_up->extra);
+        const bool reordered = src0_extra && src0_extra->optimized_feature.reorder;
+        const bool reordered_up = src0_up_extra && src0_up_extra->optimized_feature.reorder;
+        if (reordered != reordered_up) return reject("async-gate-up-reorder-layout-mismatch");
+
+        // Pool-backed scratch is retained for the non-graph path. When recording or
+        // warming a compatible command graph, these allocations are replaced by the
+        // stable per-graph USM buffers reserved by ggml_backend_sycl_graph_compute().
+        ggml_sycl_pool_alloc<mmid_row_mapping> local_row_mapping(ctx.pool());
+        ggml_sycl_pool_alloc<int32_t> local_route_row_by_pair(ctx.pool());
+        ggml_sycl_pool_alloc<float> local_dst(ctx.pool());
+        ggml_sycl_pool_alloc<int32_t> local_sort_counts(ctx.pool());
+        ggml_sycl_pool_alloc<int32_t> local_expert_offsets(ctx.pool());
+        ggml_sycl_pool_alloc<int32_t> local_small_tile_prefix(ctx.pool());
+        ggml_sycl_pool_alloc<int32_t> local_large_tile_prefix(ctx.pool());
+        ggml_sycl_pool_alloc<char> local_packed_activations(ctx.pool());
+
+        ggml_sycl_moe_scratch_view scratch = {};
+        if (graph_moe_scratch != nullptr) {
+            scratch = *graph_moe_scratch;
+        } else {
+            scratch.row_mapping = local_row_mapping.alloc((size_t) n_routed_rows);
+            scratch.route_row_by_pair = local_route_row_by_pair.alloc((size_t) n_routed_rows);
+            scratch.dst = local_dst.alloc(output_elements);
+            scratch.sort_counts = local_sort_counts.alloc(sort_count_elements);
+            scratch.expert_offsets = local_expert_offsets.alloc((size_t) n_as + 1);
+            scratch.small_tile_prefix = local_small_tile_prefix.alloc((size_t) n_as + 1);
+            scratch.large_tile_prefix = local_large_tile_prefix.alloc((size_t) n_as + 1);
+            scratch.packed_activations = local_packed_activations.alloc(packed_bytes);
+        }
+        if (scratch.row_mapping == nullptr || scratch.route_row_by_pair == nullptr || scratch.dst == nullptr ||
+            scratch.sort_counts == nullptr || scratch.expert_offsets == nullptr ||
+            scratch.small_tile_prefix == nullptr || scratch.large_tile_prefix == nullptr ||
+            scratch.packed_activations == nullptr) {
+            return reject("async-graph-or-pool-scratch-unavailable");
+        }
+
+        std::vector<int64_t> no_host_counts;
+        std::vector<int64_t> no_host_offsets;
+        sycl::event route_event;
+        if (!mmid_gpu_counting_sort_rows(ids, n_ids, n_as, n_tokens, n_routed_rows,
+                                         scratch.row_mapping, no_host_counts, no_host_offsets,
+                                         *stream, ctx.pool(), scratch.sort_counts, scratch.expert_offsets,
+                                         &route_event, scratch.route_row_by_pair)) {
+            return reject("async-GPU-expert-counting-sort-unavailable");
+        }
+        if (ggml_sycl_moe_glu_async_route_validation_enabled()) {
+            route_event.wait();
+            if (!mmid_validate_gpu_route_map(ids, n_ids, n_as, n_tokens, n_routed_rows,
+                                             scratch.row_mapping, scratch.expert_offsets,
+                                             scratch.route_row_by_pair, *stream)) {
+                // All sorter work is complete before returning. The original unfused graph can
+                // safely execute instead of consuming an invalid or incomplete device route map.
+                return reject("async-GPU-route-map-validation-failed; using original graph");
+            }
+        }
+
+        const char * src1_original = (const char *) src1->data;
+        const int64_t ne11 = src1->ne[1];
+        const size_t nb11 = src1->nb[1];
+        const size_t nb12 = src1->nb[2];
+        const int32_t * offsets_device = scratch.expert_offsets;
+        const mmid_row_mapping * mapping_device = scratch.row_mapping;
+        const int32_t * route_row_by_pair = scratch.route_row_by_pair;
+
+        sycl::event gemm_event;
+        if (!ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
+                src0->type, reordered, src0->data, src0->nb[2], src0_up->data, src0_up->nb[2],
+                src1_original, nb11, nb12, ne11, n_tokens, mapping_device, ggml_sycl_src1_prec(mmid),
+                scratch.dst, offsets_device, n_as, n_ff, K, n_routed_rows, route_event,
+                &gemm_event, &scratch, ctx.pool(), stream)) {
+            // The runner declines before submitting activation packing or GEMM. Keep the route
+            // map/scratch alive until the queued counting-sort scatter has finished.
+            route_event.wait();
+            return reject("async-device-offset-XMXG-runner-declined-before-output");
+        }
+
+        // Inverse route mapping lets one output kernel handle both valid rows and skipped
+        // expert slots. This replaces a separate zero-skipped-rows launch plus a guarded
+        // sorted-row scatter, and writes each [slot, token] output row contiguously.
+        const size_t scatter_local = std::min<size_t>(256,
+            ggml_sycl_info().max_work_group_sizes[ctx.device]);
+        if (scatter_local == 0) {
+            gemm_event.wait();
+            return reject("async-output-scatter-zero-workgroup-size");
+        }
+        const size_t scatter_blocks = ((size_t) n_ff + scatter_local - 1) / scatter_local;
+        const size_t scatter_global_cols = scatter_blocks * scatter_local;
+        const float * compact = scratch.dst;
+        char * output = (char *) glu->data;
+        const size_t out_nb0 = glu->nb[0], out_nb1 = glu->nb[1], out_nb2 = glu->nb[2];
+        sycl::event output_scatter_event = stream->submit([&](sycl::handler & cgh) {
+            cgh.depends_on(gemm_event);
+            sycl::local_accessor<int32_t, 1> compact_row_local(sycl::range<1>(1), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<2>(
+                    sycl::range<2>((size_t) n_routed_rows, scatter_global_cols),
+                    sycl::range<2>(1, scatter_local)),
+                [=](sycl::nd_item<2> item) {
+                    const size_t pair = (size_t) item.get_group(0);
+                    const size_t lane = item.get_local_id(1);
+                    if (lane == 0) compact_row_local[0] = route_row_by_pair[pair];
+                    sycl::group_barrier(item.get_group());
+                    const int32_t compact_row = compact_row_local[0];
+                    const size_t slot = pair % (size_t) n_ids;
+                    const size_t token = pair / (size_t) n_ids;
+                    const size_t first_col = (size_t) item.get_group(1) * scatter_local + lane;
+                    for (size_t col = first_col; col < (size_t) n_ff; col += scatter_local) {
+                        const float value = compact_row >= 0
+                            ? compact[(size_t) compact_row * (size_t) n_ff + col]
+                            : 0.0f;
+                        float * dst = (float *)(output + slot * out_nb1 + token * out_nb2 + col * out_nb0);
+                        *dst = value;
+                    }
+                });
+        });
+
+        if (ggml_sycl_moe_glu_async_wait_scatter_enabled()) {
+            output_scatter_event.wait_and_throw();
+            GGML_LOG_INFO("[SYCL][MOE-GLU][LIFETIME] output-scatter completion fence passed\n");
+        }
+
+        if (ggml_sycl_moe_glu_async_io_validation_enabled()) {
+            // Validation mode intentionally waits for the scatter before reading the output.
+            output_scatter_event.wait();
+            if (!mmid_validate_async_output_scatter(glu, compact, offsets_device, route_row_by_pair,
+                                                    n_as, n_ids, n_tokens, n_ff, n_routed_rows, *stream)) {
+                return reject("async-output-scatter-validation-failed; using original graph");
+            }
+        }
+
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("SYCL MoE gate-up SwiGLU: device-resident routing and tile scheduling active "
+                          "(experts=%lld, routed_rows=%lld; no host boundary readback or tile upload)\n",
+                          (long long) n_as, (long long) n_routed_rows);
+        }
+        return true;
+    }
+
     // Allocate the compact stable route mapping and retain only the small expert offsets on host.
     ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), (size_t) n_routed_rows);
     if (dev_row_mapping.get() == nullptr) return reject("route-mapping-allocation-failed");
@@ -6970,42 +7523,57 @@ static bool ggml_sycl_mul_mat_id_swiglu_fused(ggml_backend_sycl_context & ctx,
             (long long) n_active_experts, (long long) min_expert_rows, (long long) max_expert_rows,
             (double) n_valid_rows / (double) n_active_experts);
     }
-    if ((uint64_t) n_valid_rows > SIZE_MAX / (uint64_t) K / sizeof(float) ||
-        (uint64_t) n_valid_rows > SIZE_MAX / (uint64_t) n_ff / sizeof(float)) {
-        return reject("activation-or-output-scratch-size-overflow");
+    const bool reuse_activations = ggml_sycl_moe_glu_reuse_activations_enabled();
+    if ((uint64_t) n_valid_rows > SIZE_MAX / (uint64_t) n_ff / sizeof(float)) {
+        return reject("output-scratch-size-overflow");
     }
-    ggml_sycl_pool_alloc<float> src1_contiguous(ctx.pool(), (size_t) n_valid_rows * (size_t) K);
-    ggml_sycl_pool_alloc<float> dst_contiguous(ctx.pool(), (size_t) n_valid_rows * (size_t) n_ff);
-    if (src1_contiguous.get() == nullptr || dst_contiguous.get() == nullptr) {
-        return reject("activation-or-output-scratch-allocation-failed");
+    if (!reuse_activations &&
+        (uint64_t) n_valid_rows > SIZE_MAX / (uint64_t) K / sizeof(float)) {
+        return reject("activation-scratch-size-overflow");
     }
 
-    const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
-    if (max_work_group_size == 0) return reject("device-reports-zero-max-workgroup-size");
-    const size_t block_size = std::min((size_t) K, (size_t) max_work_group_size);
-    if (block_size == 0) return reject("activation-pack-kernel-has-zero-local-size");
-    sycl::range<3> block_dims(1, 1, block_size);
-    sycl::range<3> grid_dims(1, 1, (size_t) n_valid_rows);
-    const char * src1_original = (const char *) src1->data;
-    const int64_t ne11 = src1->ne[1];
-    const size_t nb11 = src1->nb[1];
-    const size_t nb12 = src1->nb[2];
-    stream->submit([&](sycl::handler & cgh) {
-        float * src1_compact = src1_contiguous.get();
-        const mmid_row_mapping * mapping = dev_row_mapping.get();
-        cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                         [=](sycl::nd_item<3> item) {
-            const int32_t routed_row = (int32_t) item.get_group(2);
-            const int32_t slot = mapping[routed_row].i1;
-            const int32_t token = mapping[routed_row].i2;
-            const float * src_row = (const float *)(src1_original + (size_t) token * nb12 +
-                                                    (size_t) (slot % ne11) * nb11);
-            float * dst_row = src1_compact + (size_t) routed_row * K;
-            for (int64_t k = item.get_local_id(2); k < K; k += item.get_local_range(2)) {
-                dst_row[k] = src_row[k];
-            }
+    // Legacy mode retains the expert-expanded F32 activation buffer for A/B comparison.
+    // Reuse mode skips this allocation: the XMXG runner converts the original [K, ne1, ne2]
+    // activation tensor once and resolves each compact expert row through dev_row_mapping.
+    ggml_sycl_pool_alloc<float> src1_contiguous(ctx.pool());
+    if (!reuse_activations &&
+        src1_contiguous.alloc((size_t) n_valid_rows * (size_t) K) == nullptr) {
+        return reject("activation-scratch-allocation-failed");
+    }
+    // Preserve pool LIFO order: input scratch (when used) is allocated before output scratch.
+    ggml_sycl_pool_alloc<float> dst_contiguous(ctx.pool(), (size_t) n_valid_rows * (size_t) n_ff);
+    if (dst_contiguous.get() == nullptr) {
+        return reject("output-scratch-allocation-failed");
+    }
+
+    if (!reuse_activations) {
+        const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
+        if (max_work_group_size == 0) return reject("device-reports-zero-max-workgroup-size");
+        const size_t block_size = std::min((size_t) K, (size_t) max_work_group_size);
+        if (block_size == 0) return reject("activation-pack-kernel-has-zero-local-size");
+        sycl::range<3> block_dims(1, 1, block_size);
+        sycl::range<3> grid_dims(1, 1, (size_t) n_valid_rows);
+        const char * src1_original = (const char *) src1->data;
+        const int64_t ne11 = src1->ne[1];
+        const size_t nb11 = src1->nb[1];
+        const size_t nb12 = src1->nb[2];
+        stream->submit([&](sycl::handler & cgh) {
+            float * src1_compact = src1_contiguous.get();
+            const mmid_row_mapping * mapping = dev_row_mapping.get();
+            cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                             [=](sycl::nd_item<3> item) {
+                const int32_t routed_row = (int32_t) item.get_group(2);
+                const int32_t slot = mapping[routed_row].i1;
+                const int32_t token = mapping[routed_row].i2;
+                const float * src_row = (const float *)(src1_original + (size_t) token * nb12 +
+                                                        (size_t) (slot % ne11) * nb11);
+                float * dst_row = src1_compact + (size_t) routed_row * K;
+                for (int64_t k = item.get_local_id(2); k < K; k += item.get_local_range(2)) {
+                    dst_row[k] = src_row[k];
+                }
+            });
         });
-    });
+    }
 
     if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
         ggml_sycl_xmx_gather_type_enabled(src0->type)) {
@@ -7018,15 +7586,23 @@ static bool ggml_sycl_mul_mat_id_swiglu_fused(ggml_backend_sycl_context & ctx,
     const bool reordered_up = src0_up_extra && src0_up_extra->optimized_feature.reorder;
     if (separate && reordered != reordered_up) return reject("gate-up-reorder-layout-mismatch");
     const int32_t src1_prec = ggml_sycl_src1_prec(mmid);
+    const float * xmxg_src1 = reuse_activations
+        ? (const float *) src1->data
+        : src1_contiguous.get();
+    const mmid_row_mapping * xmxg_row_mapping = reuse_activations ? dev_row_mapping.get() : nullptr;
+    const int64_t xmxg_src1_ne1 = reuse_activations ? src1->ne[1] : 0;
+    const int64_t xmxg_src1_ne2 = reuse_activations ? src1->ne[2] : 0;
     const bool fused = separate
         ? ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
             src0->type, reordered, src0->data, src0->nb[2], src0_up->data, src0_up->nb[2],
-            src1_contiguous.get(), src1_prec, dst_contiguous.get(), expert_row_offsets.data(),
-            n_as, n_ff, K, n_routed_rows, ctx.pool(), stream)
+            xmxg_src1, src1_prec, dst_contiguous.get(), expert_row_offsets.data(),
+            n_as, n_ff, K, n_routed_rows, ctx.pool(), stream,
+            xmxg_row_mapping, xmxg_src1_ne1, xmxg_src1_ne2)
         : ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(
-            src0->type, reordered, src0->data, src0->nb[2], src1_contiguous.get(),
+            src0->type, reordered, src0->data, src0->nb[2], xmxg_src1,
             src1_prec, dst_contiguous.get(), expert_row_offsets.data(),
-            n_as, n_ff, K, n_routed_rows, ctx.pool(), stream);
+            n_as, n_ff, K, n_routed_rows, ctx.pool(), stream,
+            xmxg_row_mapping, xmxg_src1_ne1, xmxg_src1_ne2);
     if (!fused) {
         // The XMXG runner declines before writing dst_contiguous; let the unmodified
         // MUL_MAT_ID + GLU graph run instead. This message is intentionally generic:
@@ -7214,6 +7790,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_sycl_op_lightning_indexer(ctx, dst);
+            break;
+        case GGML_OP_QSA_SELECT:
+            ggml_sycl_op_qsa_select(ctx, dst);
             break;
         case GGML_OP_DUP:
             ggml_sycl_dup(ctx, dst);
@@ -7775,7 +8354,8 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
-static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph,
+                                                   const ggml_sycl_moe_scratch_view * graph_moe_scratch) {
     if (g_ggml_sycl_debug) {
         int n_rope = 0;
         int n_view = 0;
@@ -7832,7 +8412,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             int fused_last_idx = i;
             if (ggml_sycl_match_separate_mmid_swiglu(cgraph, i, &gate_mmid, &up_mmid,
                                                       &fused_glu, &fused_last_idx)) {
-                if (ggml_sycl_mul_mat_id_swiglu_fused(*sycl_ctx, gate_mmid, up_mmid, fused_glu)) {
+                if (ggml_sycl_mul_mat_id_swiglu_fused(*sycl_ctx, gate_mmid, up_mmid, fused_glu, graph_moe_scratch)) {
                     if (g_ggml_sycl_debug) {
                         GGML_LOG_INFO("[SYCL][MOE-GLU] consumed separate graph nodes %d..%d\n", i, fused_last_idx);
                     }
@@ -7843,7 +8423,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 // Direct MUL_MAT_ID operands belong to the separate-weight topology. Do not
                 // run the merged VIEW matcher on them: that only produces a misleading miss.
                 if (ggml_sycl_match_mmid_swiglu(cgraph, i, &fused_glu, &fused_last_idx) &&
-                    ggml_sycl_mul_mat_id_swiglu_fused(*sycl_ctx, node, nullptr, fused_glu)) {
+                    ggml_sycl_mul_mat_id_swiglu_fused(*sycl_ctx, node, nullptr, fused_glu, graph_moe_scratch)) {
                     if (g_ggml_sycl_debug) {
                         GGML_LOG_INFO("[SYCL][MOE-GLU] consumed merged graph nodes %d..%d\n", i, fused_last_idx);
                     }
@@ -8029,8 +8609,320 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
 }
 
 #ifdef GGML_SYCL_GRAPH
+void ggml_sycl_moe_graph_scratch::clear() {
+    if (queue_valid) {
+        try {
+            if (queue != nullptr) queue->wait_and_throw();
+        } catch (...) {
+            // Destruction must still release all USM allocations if a previous
+            // graph execution reported an asynchronous error.
+        }
+        auto release = [&](void * ptr) {
+            if (ptr != nullptr) {
+                try {
+                    if (queue != nullptr) sycl::free(ptr, *queue);
+                } catch (...) {
+                }
+            }
+        };
+        release(view.row_mapping);
+        release(view.route_row_by_pair);
+        release(view.dst);
+        release(view.sort_counts);
+        release(view.expert_offsets);
+        release(view.small_tile_prefix);
+        release(view.large_tile_prefix);
+        release(view.packed_activations);
+    }
+    view = {};
+    row_capacity = 0;
+    output_capacity = 0;
+    sort_count_capacity = 0;
+    expert_capacity = 0;
+    packed_activation_bytes = 0;
+    queue = nullptr;
+    queue_valid = false;
+}
+
+ggml_sycl_moe_graph_scratch::~ggml_sycl_moe_graph_scratch() {
+    clear();
+}
+
 static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
+}
+
+// Only permit graph capture when the device-offset runner is guaranteed to
+// accept the fused node. Its diagnostic modes intentionally synchronize or
+// read back data and therefore remain incompatible with command-graph capture.
+static bool ggml_sycl_moe_async_graph_candidate_supported(
+        ggml_backend_sycl_context * sycl_ctx, const ggml_tensor * gate,
+        const ggml_tensor * up, const ggml_tensor * glu) {
+    if (sycl_ctx == nullptr || gate == nullptr || up == nullptr || glu == nullptr ||
+        gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID ||
+        ggml_mul_mat_id_is_sum(gate) || ggml_mul_mat_id_is_sum(up) ||
+        !ggml_sycl_moe_swiglu_xmxg_enabled() || !ggml_sycl_mmid_gpu_sort_enabled() ||
+        !ggml_sycl_moe_glu_async_offsets_enabled()) {
+        return false;
+    }
+
+    if (ggml_sycl_moe_glu_async_route_validation_enabled() ||
+        ggml_sycl_moe_glu_async_io_validation_enabled() ||
+        ggml_sycl_moe_glu_async_wait_scatter_enabled()) {
+        return false;
+    }
+    const char * validate_gemm = std::getenv("GGML_SYCL_MOE_GLU_ASYNC_VALIDATE_GEMM");
+    if (validate_gemm != nullptr && std::atoi(validate_gemm) != 0) {
+        return false;
+    }
+
+    const ggml_tensor * gate_w = gate->src[0];
+    const ggml_tensor * up_w = up->src[0];
+    const ggml_tensor * activation = gate->src[1];
+    const ggml_tensor * ids = gate->src[2];
+    if (gate_w == nullptr || up_w == nullptr || activation == nullptr || ids == nullptr ||
+        gate_w->data == nullptr || up_w->data == nullptr || activation->data == nullptr ||
+        ids->data == nullptr || glu->data == nullptr ||
+        up->src[1] != activation || up->src[2] != ids ||
+        ggml_sycl_src1_prec(up) != ggml_sycl_src1_prec(gate)) {
+        return false;
+    }
+
+    if ((gate_w->type != GGML_TYPE_Q4_K && gate_w->type != GGML_TYPE_Q5_K) || up_w->type != gate_w->type ||
+        activation->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        !ggml_is_contiguous(gate_w) || !ggml_is_contiguous(up_w) || !ggml_is_contiguous(activation) ||
+        !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || !ggml_is_contiguous(glu) ||
+        ggml_backend_buffer_is_sycl_split(gate_w->buffer) || ggml_backend_buffer_is_sycl_split(up_w->buffer)) {
+        return false;
+    }
+
+    const int64_t n_ids = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    const int64_t K = gate_w->ne[0];
+    const int64_t n_as = gate_w->ne[2];
+    const int64_t M = glu->ne[0];
+    if (gate_w->ne[3] != 1 || up_w->ne[3] != 1 || activation->ne[3] != 1 ||
+        gate->ne[3] != 1 || up->ne[3] != 1 || glu->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        n_ids <= 0 || n_tokens <= 1 || n_tokens > INT32_MAX || n_ids > INT32_MAX / n_tokens ||
+        K <= 0 || K > INT32_MAX || K % QK_K != 0 || n_as <= 0 || n_as > INT32_MAX ||
+        M <= 0 || M > INT32_MAX || M % 128 != 0 ||
+        activation->ne[0] != K || activation->ne[1] <= 0 || activation->ne[2] != n_tokens ||
+        ids->nb[0] != sizeof(int32_t) ||
+        ids->nb[1] == 0 || ids->nb[1] < (size_t) n_ids * sizeof(int32_t) ||
+        (size_t) n_tokens > SIZE_MAX / ids->nb[1] ||
+        gate->ne[1] != n_ids || gate->ne[2] != n_tokens || up->ne[1] != n_ids || up->ne[2] != n_tokens ||
+        gate->ne[0] != M || up->ne[0] != M || glu->ne[1] != n_ids || glu->ne[2] != n_tokens ||
+        gate_w->ne[1] != M || up_w->ne[1] != M || up_w->ne[2] != n_as) {
+        return false;
+    }
+
+    const auto * gate_extra = static_cast<const ggml_tensor_extra_gpu *>(gate_w->extra);
+    const auto * up_extra = static_cast<const ggml_tensor_extra_gpu *>(up_w->extra);
+    const bool gate_reordered = gate_extra != nullptr && gate_extra->optimized_feature.reorder;
+    const bool up_reordered = up_extra != nullptr && up_extra->optimized_feature.reorder;
+    if (gate_reordered != up_reordered) return false;
+
+    const size_t block_bytes = gate_w->type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+    const uint64_t expected_blocks = (uint64_t) M * (uint64_t) (K / QK_K);
+    if (expected_blocks > INT32_MAX || gate_w->nb[2] == 0 || up_w->nb[2] == 0 ||
+        gate_w->nb[2] % block_bytes != 0 || up_w->nb[2] % block_bytes != 0 ||
+        gate_w->nb[2] / block_bytes != expected_blocks || up_w->nb[2] / block_bytes != expected_blocks ||
+        ggml_sycl_info().max_work_group_sizes[sycl_ctx->device] == 0) {
+        return false;
+    }
+
+    return ggml_sycl_xmxg_q4k_q5k_swiglu_separate_device_offsets_available(
+        gate_w->type, ggml_sycl_src1_prec(gate), sycl_ctx->stream());
+}
+
+// Reserve persistent, bounded USM scratch before command-graph recording. The
+// same buffers are reused by warmup, recording and replay; they are owned by the
+// graph object and outlive its executable command graph.
+static bool ggml_sycl_graph_reserve_moe_scratch(
+        ggml_sycl_graph * graph, ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    if (graph == nullptr || sycl_ctx == nullptr || cgraph == nullptr ||
+        !ggml_sycl_moe_glu_async_offsets_enabled()) {
+        return true;
+    }
+
+    size_t required_rows = 0;
+    size_t required_output = 0;
+    size_t required_sort_counts = 0;
+    size_t required_experts = 0;
+    size_t required_packed_bytes = 0;
+    const queue_ptr stream = sycl_ctx->stream();
+    if (!stream) return false;
+    sycl::queue & q = *stream;
+    const size_t local_mem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+
+    auto multiply = [](size_t a, size_t b, size_t & result) {
+        if (b != 0 && a > SIZE_MAX / b) return false;
+        result = a * b;
+        return true;
+    };
+    auto add = [](size_t a, size_t b, size_t & result) {
+        if (a > SIZE_MAX - b) return false;
+        result = a + b;
+        return true;
+    };
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) continue;
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * up = nullptr;
+        ggml_tensor * glu = nullptr;
+        int last_idx = i;
+        if (!ggml_sycl_match_separate_mmid_swiglu(cgraph, i, &gate, &up, &glu, &last_idx)) continue;
+        // Single-token candidates are deliberately handled by the existing decode path.
+        if (gate == nullptr || gate->src[1] == nullptr || gate->src[1]->ne[2] <= 1) {
+            i = last_idx;
+            continue;
+        }
+        if (!ggml_sycl_moe_async_graph_candidate_supported(sycl_ctx, gate, up, glu)) {
+            return false;
+        }
+        // Perform lazy weight reordering during graph setup, never while a graph
+        // is being recorded. The fused executor uses one shared layout flag for
+        // gate and up, so reject graph capture if the two reorders diverge.
+        opt_for_reorder_id(sycl_ctx, gate->src[0]);
+        opt_for_reorder_id(sycl_ctx, up->src[0]);
+        const auto * gate_extra = static_cast<const ggml_tensor_extra_gpu *>(gate->src[0]->extra);
+        const auto * up_extra = static_cast<const ggml_tensor_extra_gpu *>(up->src[0]->extra);
+        const bool gate_reordered = gate_extra != nullptr && gate_extra->optimized_feature.reorder;
+        const bool up_reordered = up_extra != nullptr && up_extra->optimized_feature.reorder;
+        if (gate_reordered != up_reordered) return false;
+
+        const ggml_tensor * weights = gate->src[0];
+        const ggml_tensor * activation = gate->src[1];
+        const ggml_tensor * ids = gate->src[2];
+        if (weights == nullptr || activation == nullptr || ids == nullptr || activation->ne[2] <= 1 ||
+            ids->ne[1] != activation->ne[2] || ids->ne[0] <= 0 || weights->ne[2] <= 0 ||
+            activation->ne[0] <= 0 || glu->ne[0] <= 0) {
+            return false;
+        }
+
+        size_t rows = 0;
+        if (!multiply((size_t) ids->ne[0], (size_t) ids->ne[1], rows) || rows == 0 || rows > INT32_MAX) {
+            return false;
+        }
+        const size_t experts = (size_t) weights->ne[2];
+        if (experts == 0 || experts > INT32_MAX) return false;
+        const size_t small_capacity = experts + (rows + 64 - 1) / 64;
+        const size_t large_capacity = experts + (rows + 128 - 1) / 128;
+        if (small_capacity > (size_t) INT_MAX || large_capacity > (size_t) INT_MAX) return false;
+        size_t output_elements = 0;
+        if (!multiply(rows, (size_t) glu->ne[0], output_elements)) return false;
+        size_t packed_elements = 0;
+        if (!multiply(rows, (size_t) activation->ne[0], packed_elements)) return false;
+        size_t packed_bytes = 0;
+        if (!multiply(packed_elements, sizeof(sycl::half), packed_bytes)) return false;
+
+        int64_t block_tokens = MMID_GPU_SORT_BLOCK_TOKENS;
+        while (block_tokens > 1 &&
+               (uint64_t) block_tokens * (uint64_t) ids->ne[0] * sizeof(int32_t) > local_mem / 2) {
+            block_tokens /= 2;
+        }
+        if ((uint64_t) block_tokens * (uint64_t) ids->ne[0] * sizeof(int32_t) > local_mem) {
+            return false;
+        }
+        const size_t lanes = std::min<size_t>((size_t) experts,
+            std::min<size_t>(128, q.get_device().get_info<sycl::info::device::max_work_group_size>()));
+        if (lanes == 0 || (experts + lanes - 1) / lanes > 8) return false;
+        const size_t n_blocks = ((size_t) ids->ne[1] + (size_t) block_tokens - 1) / (size_t) block_tokens;
+        size_t histogram_items = 0;
+        if (!multiply(n_blocks, experts, histogram_items) || !add(histogram_items, n_blocks, histogram_items)) {
+            return false;
+        }
+
+        required_rows = std::max(required_rows, rows);
+        required_output = std::max(required_output, output_elements);
+        required_sort_counts = std::max(required_sort_counts, histogram_items);
+        required_experts = std::max(required_experts, experts);
+        required_packed_bytes = std::max(required_packed_bytes, packed_bytes);
+        i = last_idx;
+    }
+
+    // No async-offset SwiGLU node in this graph. If this graph object previously
+    // owned MoE scratch, discard its executable graph before releasing those USM
+    // pointers so stale captures cannot outlive the buffers.
+    if (required_rows == 0) {
+        auto & scratch = graph->moe_scratch;
+        if (scratch.queue_valid) {
+            graph->exec_graph.reset();
+            graph->warmup_complete = false;
+            scratch.clear();
+        }
+        return true;
+    }
+
+    size_t required_bytes = 0;
+    size_t part = 0;
+    if (!multiply(required_rows, sizeof(mmid_row_mapping), part) || !add(required_bytes, part, required_bytes) ||
+        !multiply(required_rows, sizeof(int32_t), part) || !add(required_bytes, part, required_bytes) ||
+        !multiply(required_output, sizeof(float), part) || !add(required_bytes, part, required_bytes) ||
+        !multiply(required_sort_counts, sizeof(int32_t), part) || !add(required_bytes, part, required_bytes) ||
+        !multiply(required_experts + 1, 3 * sizeof(int32_t), part) || !add(required_bytes, part, required_bytes) ||
+        !add(required_bytes, required_packed_bytes, required_bytes)) {
+        return false;
+    }
+    // Keep graph-retained scratch bounded. Oversized prefill graphs use the normal
+    // non-graph path instead of pinning an unexpectedly large allocation to a graph.
+    constexpr size_t max_graph_moe_scratch = (size_t) 1024 * 1024 * 1024;
+    if (required_bytes > max_graph_moe_scratch) return false;
+
+    auto & scratch = graph->moe_scratch;
+    if (scratch.row_capacity >= required_rows && scratch.output_capacity >= required_output &&
+        scratch.sort_count_capacity >= required_sort_counts && scratch.expert_capacity >= required_experts &&
+        scratch.packed_activation_bytes >= required_packed_bytes && scratch.queue_valid) {
+        return true;
+    }
+
+    // A resized scratch arena invalidates any executable graph that captured its
+    // old pointers. Drop that graph first; clear() waits for prior queue use before
+    // releasing the old USM buffers.
+    graph->exec_graph.reset();
+    graph->warmup_complete = false;
+    scratch.clear();
+    scratch.queue = stream;
+    scratch.queue_valid = true;
+
+    auto allocate = [&](size_t bytes) -> void * {
+        if (bytes == 0) return nullptr;
+        return sycl::malloc_device(bytes, q);
+    };
+    try {
+        scratch.view.row_mapping = static_cast<mmid_row_mapping *>(allocate(required_rows * sizeof(mmid_row_mapping)));
+        scratch.view.route_row_by_pair = static_cast<int32_t *>(allocate(required_rows * sizeof(int32_t)));
+        scratch.view.dst = static_cast<float *>(allocate(required_output * sizeof(float)));
+        scratch.view.sort_counts = static_cast<int32_t *>(allocate(required_sort_counts * sizeof(int32_t)));
+        scratch.view.expert_offsets = static_cast<int32_t *>(allocate((required_experts + 1) * sizeof(int32_t)));
+        scratch.view.small_tile_prefix = static_cast<int32_t *>(allocate((required_experts + 1) * sizeof(int32_t)));
+        scratch.view.large_tile_prefix = static_cast<int32_t *>(allocate((required_experts + 1) * sizeof(int32_t)));
+        scratch.view.packed_activations = allocate(required_packed_bytes);
+    } catch (const sycl::exception & e) {
+        GGML_LOG_WARN("%s: unable to reserve graph-owned MoE scratch: %s\n", __func__, e.what());
+        scratch.clear();
+        return false;
+    }
+    if (scratch.view.row_mapping == nullptr || scratch.view.route_row_by_pair == nullptr ||
+        scratch.view.dst == nullptr || scratch.view.sort_counts == nullptr ||
+        scratch.view.expert_offsets == nullptr || scratch.view.small_tile_prefix == nullptr ||
+        scratch.view.large_tile_prefix == nullptr || scratch.view.packed_activations == nullptr) {
+        GGML_LOG_WARN("%s: graph-owned MoE scratch allocation failed (%zu bytes requested)\n",
+                      __func__, required_bytes);
+        scratch.clear();
+        return false;
+    }
+    scratch.row_capacity = required_rows;
+    scratch.output_capacity = required_output;
+    scratch.sort_count_capacity = required_sort_counts;
+    scratch.expert_capacity = required_experts;
+    scratch.packed_activation_bytes = required_packed_bytes;
+    if (g_ggml_sycl_debug) {
+        GGML_LOG_INFO("[SYCL][MOE-GLU] reserved graph-stable device scratch: %zu bytes\n", required_bytes);
+    }
+    return true;
 }
 
 static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph * cgraph) {
@@ -8098,6 +8990,8 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // ggml_sycl_op_mul_mat_sycl() is the last resort of the dispatch and the only user of oneDNN.
     // The reorder decision that ggml_sycl_mul_mat() makes between DMMV and MMVQ is left out here:
     // neither uses a library.
+    // The shared DMMV predicate is precision-aware: it also covers the direct F32-activation
+    // BF16 HC matvec path, so those nodes are graph-safe and must not be classified as oneDNN.
     if (can_use_dequantize_mul_mat_vec(src0, src1, dst) || can_use_mul_mat_vec_q(device, src0, src1, dst) ||
         can_use_mul_mat_q(src0, src1, dst)) {
         return false;
@@ -8106,7 +9000,11 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // the branch order below follows ggml_sycl_op_mul_mat_sycl(); graphs are single device only, so
     // row_diff == src0->ne[1] and src1_ncols == src1->ne[1] there
 #if defined(GGML_SYCL_HAS_BF16)
-    if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0)) {
+    // Match the BF16 branch in ggml_sycl_op_mul_mat_sycl(): use oneDNN only
+    // when the BF16-specific probe confirmed a non-reference implementation.
+    // Otherwise dispatch falls through to the F32 conversion path below.
+    if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0) &&
+        src0->ne[1] == dst->ne[0] && ggml_sycl_dnnl_has_optimized_bf16_gemm(device)) {
         return true;
     }
 #endif
@@ -8118,7 +9016,7 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 #endif
     // the F32 branch only uses oneDNN for large GEMMs and calls oneMKL directly otherwise
     const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
-    return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS;
+    return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS && ggml_sycl_dnnl_has_optimized_gemm(device);
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(dst);
@@ -8147,11 +9045,10 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
             default:
                 break;
             case GGML_OP_MUL_MAT_ID:
-                // The fused MoE gate/up + SwiGLU path currently performs host-side routing
-                // metadata readback and uploads a host-built tile descriptor array. Both paths
-                // contain blocking queue waits, which are illegal while this queue is recording
-                // a SYCL command graph. Keep the fusion enabled, but execute this cgraph through
-                // the ordinary SYCL submission path instead of command-graph capture/replay.
+                // The ordinary fused prefill fallback still performs host-side boundary readback
+                // and descriptor uploads. The device-offset path is graph-safe only for
+                // separate gate/up nodes with graph-owned scratch and with all host-validation
+                // waits disabled. Single-token decode remains on the normal graph path.
                 if (ggml_sycl_moe_swiglu_xmxg_enabled()) {
                     ggml_tensor * gate_mmid = nullptr;
                     ggml_tensor * up_mmid = nullptr;
@@ -8161,12 +9058,6 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                         cgraph, i, &gate_mmid, &up_mmid, &fused_glu, &fused_last_idx);
                     const bool merged_candidate = !separate_candidate &&
                         ggml_sycl_match_mmid_swiglu(cgraph, i, &fused_glu, &fused_last_idx);
-                    // The fused gate/up kernel is a prefill path only. For single-token
-                    // decode (src1->ne[2] == 1), ggml_sycl_mul_mat_id_swiglu_fused()
-                    // rejects the shape and the regular MMVQ decode kernel is used. Do not
-                    // disable command graphs for that graph: doing so would silently remove
-                    // graph replay from every token-generation step even though the fusion
-                    // never executes.
                     ggml_tensor * fusion_mmid = separate_candidate ? gate_mmid : node;
                     const ggml_tensor * fusion_activation = fusion_mmid ? fusion_mmid->src[1] : nullptr;
                     const ggml_tensor * fusion_ids = fusion_mmid ? fusion_mmid->src[2] : nullptr;
@@ -8174,10 +9065,19 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                         fusion_activation->ne[2] > 1 && fusion_ids->ne[1] == fusion_activation->ne[2];
 
                     if ((separate_candidate || merged_candidate) && multi_token_fusion) {
+                        if (separate_candidate && ggml_sycl_moe_glu_async_offsets_enabled() &&
+                            ggml_sycl_moe_async_graph_candidate_supported(ctx, gate_mmid, up_mmid, fused_glu)) {
+                            // The fused executor consumes gate/up/GLU as one graph operation.
+                            // Skip their ordinary MUL_MAT_ID sync checks as well.
+                            i = fused_last_idx;
+                            continue;
+                        }
+                        const char * reason = separate_candidate && ggml_sycl_moe_glu_async_offsets_enabled()
+                            ? "device-offset path is not graph-compatible for this shape/precision/debug mode"
+                            : "host-side routing/descriptor synchronization";
                         GGML_LOG_INFO(
-                            "%s: disabling SYCL graphs for prefill SwiGLU fusion %s (tokens=%lld): "
-                            "host-side routing/descriptor synchronization\n",
-                            __func__, node->name, (long long) fusion_activation->ne[2]);
+                            "%s: disabling SYCL graphs for prefill SwiGLU fusion %s (tokens=%lld): %s\n",
+                            __func__, node->name, (long long) fusion_activation->ne[2], reason);
                         return false;
                     }
                 }
@@ -8268,9 +9168,29 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 }
             }
 
+            if (graph->compatible && ggml_sycl_moe_glu_async_offsets_enabled() &&
+                !ggml_sycl_graph_reserve_moe_scratch(graph, sycl_ctx, cgraph)) {
+                graph->compatible = false;
+                graph->warmup_complete = false;
+                graph->exec_graph.reset();
+                graph->moe_scratch.clear();
+                GGML_LOG_INFO("%s: disabling SYCL graphs because graph-owned MoE scratch could not be reserved\n",
+                              __func__);
+                sycl_ctx->graph_compatible = false;
+            }
+            if (!graph->compatible && (graph->exec_graph || graph->moe_scratch.queue_valid)) {
+                // Do not retain an executable graph that may capture scratch for a
+                // previous graph shape or a now-incompatible async MoE topology.
+                graph->exec_graph.reset();
+                graph->warmup_complete = false;
+                graph->moe_scratch.clear();
+            }
             use_sycl_graph = graph->compatible;
         }
     }
+    const ggml_sycl_moe_scratch_view * graph_moe_scratch =
+        use_sycl_graph && graph != nullptr && graph->moe_scratch.queue_valid
+            ? &graph->moe_scratch.view : nullptr;
     if (use_sycl_graph) {
         const bool properties_changed = ggml_sycl_graph_update_required(graph, cgraph);
         bool replay_graph = false;
@@ -8302,7 +9222,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()), {sycl_ex::property::graph::assume_buffer_outlives_graph{}});
 
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
-                ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+                ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph, graph_moe_scratch);
                 model_sycl_graph.end_recording();
 
                 if (!graph->exec_graph || !graph_update_support) {
@@ -8327,12 +9247,12 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
 
             sycl_ctx->stream()->ext_oneapi_graph(*(graph->exec_graph));
         } else {
-            ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+            ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph, graph_moe_scratch);
         }
     } else
 #endif
     {
-        ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+        ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph, nullptr);
     }
     return GGML_STATUS_SUCCESS;
 }
@@ -8675,6 +9595,54 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 op->src[3]->type == GGML_TYPE_F16 &&
                 op->type == GGML_TYPE_F32 &&
                 op->src[0]->ne[0] == WARP_SIZE * 8;
+        case GGML_OP_QSA_SELECT: {
+            if (!ggml_sycl_qsa_select_enabled() || op->src[2] == nullptr) {
+                return false;
+            }
+            const int32_t mode = ggml_get_op_params_i32(op, 1);
+            // Keep the first SYCL QSA bring-up to single-submit kernels. The dense and
+            // pool-layout modes use multi-submit/event dependencies and remain on the
+            // existing CPU fallback until command-graph execution is validated.
+            if (mode == GGML_QSA_SELECT_DENSE ||
+                mode == GGML_QSA_SELECT_POOL_MEMBERS ||
+                mode == GGML_QSA_SELECT_POOL_REP ||
+                mode == GGML_QSA_SELECT_POOL_END) {
+                return false;
+            }
+            const ggml_tensor * vis = op->src[2];
+            const bool vis_by_pos = vis->type == GGML_TYPE_I32 && ggml_is_contiguous(vis);
+            const bool vis_by_mask = vis->type == GGML_TYPE_F16 &&
+                vis->nb[0] == ggml_type_size(GGML_TYPE_F16) &&
+                vis->nb[2] == vis->ne[1] * vis->nb[1] &&
+                vis->nb[3] == vis->ne[2] * vis->nb[2];
+            const bool query_pos_ok = op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 &&
+                ggml_is_contiguous(op->src[3]);
+            if (mode == GGML_QSA_SELECT_ROWS || mode == GGML_QSA_SELECT_MASK || mode == GGML_QSA_SELECT_DENSE) {
+                const bool need_selection = op->src[0] && op->src[1] &&
+                    op->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[0]) &&
+                    op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]);
+                if (!need_selection) {
+                    return false;
+                }
+                if (mode == GGML_QSA_SELECT_ROWS) {
+                    return op->type == GGML_TYPE_I32 && (vis_by_pos || vis_by_mask) &&
+                        (!vis_by_pos || query_pos_ok);
+                }
+                return op->type == GGML_TYPE_F16 && (vis_by_pos || vis_by_mask) &&
+                    (!vis_by_pos || query_pos_ok);
+            }
+            if (mode == GGML_QSA_SELECT_CAUSAL) {
+                return op->type == GGML_TYPE_F16 && vis_by_pos && query_pos_ok;
+            }
+            if (mode == GGML_QSA_SELECT_POOL_MEMBERS || mode == GGML_QSA_SELECT_POOL_REP ||
+                mode == GGML_QSA_SELECT_POOL_END) {
+                return op->type == GGML_TYPE_I32 && vis_by_pos && op->src[3] != nullptr &&
+                    op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3]) &&
+                    ggml_nelements(op->src[3]) == 4;
+            }
+            // Tile-list/mask modes remain on the existing fallback path until SYCL sparse flash attention supports them.
+            return false;
+        }
         case GGML_OP_CPY:
             {
                 ggml_type src0_type = op->src[0]->type;

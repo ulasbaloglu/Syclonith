@@ -127,6 +127,10 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_h_from(llama_context & tgt, const float * row_first);                    // llama_set_mtp_h_from
+    bool set_mtp_h_self_enabled(bool enable);                                             // llama_set_mtp_h_self_enabled
+    bool set_mtp_h_from_self();                                                           // llama_set_mtp_h_from_self
+    bool mtp_h_self_stage(const ggml_tensor * src, ggml_backend_t backend, int64_t row);
+    void mtp_h_self_release();
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -391,6 +395,16 @@ private:
 
     // this context's hidden-state input read from another's device rows (cparams.mtp_h_src points here)
     llama_mtp_h_src mtp_h_src;
+
+    // Optional single-row, persistent device staging for iterative MTP draft -> draft handoff.
+    // The previous graph's output lives in the scheduler's compute arena and cannot safely be
+    // referenced by the next graph after its allocator reuses that arena.
+    bool                    mtp_h_self_enabled = false;
+    bool                    mtp_h_self_ready   = false;
+    ggml_context_ptr        mtp_h_self_ctx;
+    ggml_backend_buffer_ptr mtp_h_self_buf;
+    ggml_tensor *           mtp_h_self         = nullptr;
+    ggml_backend_t          mtp_h_self_backend = nullptr;
 
     // pipeline stages: the MTP draft fed per ubatch (llama_set_nextn_rows_cb); nextn_rows_want: the unmasked nextn rows
     // the host output buffer holds (-1: n_batch, without the cb or the stages)

@@ -235,6 +235,16 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
 
+    {
+        common_params ple_params;
+        argv = {"binary_name", "-m", "backbone.gguf", "--ple", "ple.gguf,extra.gguf",
+                "--shard", "third.gguf", "--ple", "ple.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ple_params, LLAMA_EXAMPLE_COMMON));
+        assert(ple_params.model.path == "backbone.gguf");
+        assert(ple_params.model.shards == std::vector<std::string>({"ple.gguf", "extra.gguf", "third.gguf", "ple.gguf"}));
+        assert(ple_params.model.get_paths() == std::vector<std::string>({"backbone.gguf", "ple.gguf", "extra.gguf", "third.gguf"}));
+    }
+
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.cpuparams.n_threads == 1234);

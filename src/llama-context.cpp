@@ -687,6 +687,7 @@ llama_context::~llama_context() {
 
     // the nextn staging buffer is borrowed from the MoE cache session: given back before it goes, once the draft read it
     h_stage_release();
+    mtp_h_self_release();
     if (h_stage_ready) { ggml_backend_event_free(h_stage_ready); h_stage_ready = nullptr; }
     if (h_stage_done)  { ggml_backend_event_free(h_stage_done);  h_stage_done  = nullptr; }
 
@@ -1801,6 +1802,92 @@ bool llama_context::set_mtp_h_from(llama_context & tgt, const float * row_first)
     return true;
 }
 
+bool llama_context::set_mtp_h_self_enabled(bool enable) {
+    if (enable && (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !cparams.embeddings_nextn ||
+                   !cparams.embeddings_nextn_masked)) {
+        return false;
+    }
+    mtp_h_self_enabled = enable;
+    if (!enable) {
+        mtp_h_self_ready = false;
+        if (mtp_h_src.src == mtp_h_self) {
+            mtp_h_src = {};
+        }
+    }
+    return true;
+}
+
+void llama_context::mtp_h_self_release() {
+    if (mtp_h_self_backend) {
+        ggml_backend_synchronize(mtp_h_self_backend);
+    }
+    mtp_h_self_ready = false;
+    mtp_h_self = nullptr;
+    mtp_h_self_buf.reset();
+    mtp_h_self_ctx.reset();
+    mtp_h_self_backend = nullptr;
+}
+
+bool llama_context::mtp_h_self_stage(const ggml_tensor * src, ggml_backend_t backend, int64_t row) {
+    if (!mtp_h_self_enabled || !src || !backend || src->type != GGML_TYPE_F32 ||
+        src->ne[0] != (int64_t) model.hparams.n_embd_out() || row < 0 || row >= src->ne[1] ||
+        !ggml_is_contiguous(src) || !sched ||
+        ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+
+    if (mtp_h_self && (mtp_h_self_backend != backend || mtp_h_self->ne[0] != src->ne[0])) {
+        mtp_h_self_release();
+    }
+
+    if (!mtp_h_self) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        mtp_h_self_ctx.reset(ggml_init(params));
+        mtp_h_self = ggml_new_tensor_2d(mtp_h_self_ctx.get(), GGML_TYPE_F32, src->ne[0], 1);
+        ggml_backend_buffer_type_t buft = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+        if (!buft) {
+            mtp_h_self_release();
+            return false;
+        }
+        mtp_h_self_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mtp_h_self_ctx.get(), buft));
+        if (!mtp_h_self_buf) {
+            mtp_h_self_release();
+            return false;
+        }
+        mtp_h_self_backend = backend;
+        LLAMA_LOG_INFO("%s: iterative MTP hidden-state device buffer %.1f KiB (%s)\n", __func__,
+                ggml_backend_buffer_get_size(mtp_h_self_buf.get()) / 1024.0,
+                ggml_backend_buffer_name(mtp_h_self_buf.get()));
+    }
+
+    // The output tensor belongs to the scheduler's compute arena. Copy it to persistent storage
+    // on the same backend queue before the next graph can reuse that arena.
+    ggml_tensor view = *src;
+    view.data = (char *) view.data + row * view.nb[1];
+    view.ne[1] = 1;
+    view.nb[2] = view.nb[3] = view.nb[1];
+    view.view_src = nullptr;
+    ggml_backend_tensor_copy_async(backend, mtp_h_self_backend, &view, mtp_h_self);
+    mtp_h_self_ready = true;
+    return true;
+}
+
+bool llama_context::set_mtp_h_from_self() {
+    if (!mtp_h_self_enabled || !mtp_h_self_ready || !mtp_h_self || !mtp_h_self_backend) {
+        return false;
+    }
+
+    // The staging tensor is allocated from this exact backend's buffer type; use the same backend
+    // for the input copy rather than another backend handle for the same physical device.
+    // row0=1 means batch row 0 consumes staged source row 0; no host row_first is needed.
+    mtp_h_src = { mtp_h_self, 1, nullptr, 1, mtp_h_self_backend, mtp_h_self_backend };
+    return true;
+}
+
 // one device too, the MTP draft takes the nextn rows of a batch of several ubatches ubatch by ubatch on the device
 // (nextn_cb), as the pipeline stages do, instead of their round trip through the host output buffer (the target's 390 MB
 // per 9536-token ubatch down, the draft's whole batch back up after the batch); LLAMA_MTP_ROWS_CB_SINGLE=0 restores the
@@ -2612,6 +2699,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
     h_nextn_dev = nullptr;
+    mtp_h_self_ready = false;
     h_rows = nullptr;
     h_rows_buf.reset();
     h_rows_ctx.reset();
@@ -3207,7 +3295,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                const bool self_h_staged = mtp_h_self_enabled && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                    masked && n_tokens_all == 1 && n_outputs_all == 1 && n_rows == 1 && ubatch.n_tokens == 1 &&
+                    t_h_nextn->ne[1] == 1 && mtp_h_self_stage(t_h_nextn, backend_h, 0);
+                if (!self_h_staged) {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
                 // the whole batch in one ubatch, its rows in batch order
                 bool whole = !masked && n_tokens_prev == 0 && (int64_t) ubatch.n_tokens == n_tokens_all &&
@@ -5583,6 +5676,14 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 bool llama_set_mtp_h_from(llama_context * ctx, llama_context * tgt, const float * row_first) {
     return ctx->set_mtp_h_from(*tgt, row_first);
+}
+
+bool llama_set_mtp_h_self_enabled(llama_context * ctx, bool enable) {
+    return ctx && ctx->set_mtp_h_self_enabled(enable);
+}
+
+bool llama_set_mtp_h_from_self(llama_context * ctx) {
+    return ctx && ctx->set_mtp_h_from_self();
 }
 
 void llama_set_nextn_rows_cb(llama_context * ctx, llama_nextn_rows_cb cb, void * user) {

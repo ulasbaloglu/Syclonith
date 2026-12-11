@@ -115,6 +115,11 @@ LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t 
 // until then); that batch carries tokens only. False, nothing set, when tgt's last decode cannot serve it (several
 // ubatches, nextn rows of the outputs only). Serves that one decode.
 LLAMA_API bool llama_set_mtp_h_from(struct llama_context * ctx, struct llama_context * tgt, const float * row_first);
+// Optional iterative MTP handoff: stage the draft's last nextn output on its own device and
+// make the next one-token draft decode read it directly, without a hidden-state D2H/H2D round trip.
+// Enable only for a single-layer, single-sequence MTP context; false selects the regular host path.
+LLAMA_API bool llama_set_mtp_h_self_enabled(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_set_mtp_h_from_self(struct llama_context * ctx);
 
 // Pipeline stages: an MTP draft fed ubatch by ubatch during the target's decode, instead of from a host copy of the
 // nextn rows of the whole batch (n_embd_out floats per token: 10 GiB of pinned RAM at a batch of 262 144 tokens).
