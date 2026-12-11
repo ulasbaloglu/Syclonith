@@ -1008,6 +1008,163 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
     });
 }
 
+// A single-token Qwen4 HC projection has N=1, while the smallest ARL-H BF16 DPAS
+// tile is 8x8x16. We replicate the activation into the eight B columns; each output
+// row then has eight identical results, and column zero is written back.
+//
+// Preserve F32 activation precision by splitting x into three BF16 components:
+//   hi  = bf16(x)
+//   mid = bf16(x - hi)
+//   lo  = bf16((x - hi) - mid)
+// Their sum retains approximately the full F32 significand. The three DPAS products
+// share one loaded weight tile and accumulate into the same FP32 accumulator.
+template <int SPLITS> class fg_bf16_hc_dpas_matvec_kernel;
+
+template <int SPLITS>
+static void fg_bf16_hc_dpas_matvec_launch(const void * weights, const float * x, float * y,
+                                          int M, int K, dpct::queue_ptr stream) {
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+    constexpr int SG = 8;
+    constexpr int TM = 8;
+    constexpr int TN = 8;
+    constexpr int TK = 16;
+    constexpr int WG = SPLITS * SG;
+    constexpr int TILE_A = TM * TK;
+    constexpr int TILE_B = TN * TK;
+    const int tiles_m = (M + TM - 1) / TM;
+    const int k_per_split = K / SPLITS;
+    const bf16_t * w = static_cast<const bf16_t *>(weights);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<bf16_t, 1> tile_a(SPLITS * TILE_A, cgh);
+        sycl::local_accessor<bf16_t, 1> tile_hi(SPLITS * TILE_B, cgh);
+        sycl::local_accessor<bf16_t, 1> tile_mid(SPLITS * TILE_B, cgh);
+        sycl::local_accessor<bf16_t, 1> tile_lo(SPLITS * TILE_B, cgh);
+        sycl::local_accessor<float, 1> partials(SPLITS * TM * TN, cgh);
+
+        cgh.parallel_for<fg_bf16_hc_dpas_matvec_kernel<SPLITS>>(
+            sycl::nd_range<1>(sycl::range<1>((size_t) tiles_m * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+                const auto sg = item.get_sub_group();
+                const int row0 = (int) item.get_group(0) * TM;
+                const int split = (int) sg.get_group_id()[0];
+                const int lane = (int) sg.get_local_id()[0];
+
+                const auto w_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                            sycl::access::decorated::no>(w);
+                auto a_ptr = tile_a.template get_multi_ptr<sycl::access::decorated::no>();
+                auto hi_ptr = tile_hi.template get_multi_ptr<sycl::access::decorated::no>();
+                auto mid_ptr = tile_mid.template get_multi_ptr<sycl::access::decorated::no>();
+                auto lo_ptr = tile_lo.template get_multi_ptr<sycl::access::decorated::no>();
+                auto partial_ptr = partials.template get_multi_ptr<sycl::access::decorated::no>();
+
+                mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN> acc;
+                mx::joint_matrix_fill(sg, acc, 0.0f);
+
+                const int k_begin = split * k_per_split;
+                const int k_end = k_begin + k_per_split;
+                for (int k0 = k_begin; k0 < k_end; k0 += TK) {
+                    const float x0 = x[k0 + 2 * lane];
+                    const float x1 = x[k0 + 2 * lane + 1];
+
+                    const bf16_t hi0 = bf16_t(x0);
+                    const bf16_t hi1 = bf16_t(x1);
+                    const float r10 = x0 - (float) hi0;
+                    const float r11 = x1 - (float) hi1;
+                    const bf16_t mid0 = bf16_t(r10);
+                    const bf16_t mid1 = bf16_t(r11);
+                    const bf16_t lo0 = bf16_t(r10 - (float) mid0);
+                    const bf16_t lo1 = bf16_t(r11 - (float) mid1);
+
+                    // B uses the same VNNI-packed layout as fused_gemm_pack_b():
+                    // [K/2][N][2]. Replicate the vector into all eight N columns.
+                    for (int n = 0; n < TN; ++n) {
+                        const int b = split * TILE_B + lane * (TN * 2) + n * 2;
+                        hi_ptr[b] = hi0;
+                        hi_ptr[b + 1] = hi1;
+                        mid_ptr[b] = mid0;
+                        mid_ptr[b + 1] = mid1;
+                        lo_ptr[b] = lo0;
+                        lo_ptr[b + 1] = lo1;
+                    }
+                    sycl::group_barrier(sg);
+
+                    mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::a, TM, TK, mx::layout::row_major> a;
+                    if (row0 + TM <= M) {
+                        mx::joint_matrix_load(sg, a, w_ptr + (size_t) row0 * K + k0, K);
+                    } else {
+                        // The 260-row HC down projection has a four-row tail. Stage
+                        // this final tile and zero the invalid rows before the DPAS load.
+                        const int row = row0 + lane;
+                        for (int j = 0; j < TK; ++j) {
+                            a_ptr[split * TILE_A + lane * TK + j] =
+                                row < M ? w[(size_t) row * K + k0 + j] : bf16_t(0.0f);
+                        }
+                        sycl::group_barrier(sg);
+                        mx::joint_matrix_load(sg, a, a_ptr + split * TILE_A, TK);
+                    }
+
+                    mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::ext_intel_packed> b_hi;
+                    mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::ext_intel_packed> b_mid;
+                    mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::ext_intel_packed> b_lo;
+                    mx::joint_matrix_load(sg, b_hi, hi_ptr + split * TILE_B, TN * 2);
+                    mx::joint_matrix_load(sg, b_mid, mid_ptr + split * TILE_B, TN * 2);
+                    mx::joint_matrix_load(sg, b_lo, lo_ptr + split * TILE_B, TN * 2);
+                    mx::joint_matrix_mad(sg, acc, a, b_hi, acc);
+                    mx::joint_matrix_mad(sg, acc, a, b_mid, acc);
+                    mx::joint_matrix_mad(sg, acc, a, b_lo, acc);
+                    sycl::group_barrier(sg);
+                }
+
+                mx::joint_matrix_store(sg, acc, partial_ptr + split * TM * TN, TN, mx::layout::row_major);
+                item.barrier(sycl::access::fence_space::local_space);
+
+                // Only subgroup zero emits the final row sums. The other seven columns
+                // are equivalent replicas; split partials are reduced in FP32 here.
+                if (split == 0 && row0 + lane < M) {
+                    float sum = 0.0f;
+                    for (int s = 0; s < SPLITS; ++s) {
+                        sum += partial_ptr[s * TM * TN + lane * TN];
+                    }
+                    y[row0 + lane] = sum;
+                }
+            });
+    });
+}
+
+bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float * y,
+                                    int M, int K, dpct::queue_ptr stream) {
+#if defined(__INTEL_LLVM_COMPILER) && defined(GGML_SYCL_HAS_BF16)
+    if (stream == nullptr || weights == nullptr || x == nullptr || y == nullptr) {
+        return false;
+    }
+    const bool down_shape = M == 260 && K == 8192;
+    const bool up_shape = M == 8192 && K == 256;
+    if (!down_shape && !up_shape) {
+        return false;
+    }
+    if ((fg_device_combos(stream->get_device()) & (1 << 7)) == 0) {
+        return false;
+    }
+    if constexpr (fg_built<8>()) {
+        if (down_shape) {
+            fg_bf16_hc_dpas_matvec_launch<4>(weights, x, y, M, K, stream);
+        } else {
+            fg_bf16_hc_dpas_matvec_launch<1>(weights, x, y, M, K, stream);
+        }
+        return true;
+    }
+#else
+    GGML_UNUSED(weights);
+    GGML_UNUSED(x);
+    GGML_UNUSED(y);
+    GGML_UNUSED(M);
+    GGML_UNUSED(K);
+    GGML_UNUSED(stream);
+#endif
+    return false;
+}
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {

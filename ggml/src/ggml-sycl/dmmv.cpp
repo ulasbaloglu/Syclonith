@@ -1,6 +1,7 @@
 #include "convert.hpp"
-#include "dmmv.hpp"
 #include "dequantize.hpp"
+#include "dmmv.hpp"
+#include "fused-gemm.hpp"
 #include "presets.hpp"
 
 #if defined(__INTEL_LLVM_COMPILER)
@@ -242,6 +243,53 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
+// F32-activation variant for BF16 weights. Unlike convert_mul_mat_vec_bf16_sycl(),
+// this kernel does not down-convert the activation or use half-precision accumulators.
+// One subgroup computes one output row; its lanes traverse contiguous groups of K values.
+static void convert_mul_mat_vec_bf16_f32_sycl(const void * vx, const float * y,
+                                              float * dst, const int ncols,
+                                              const int nrows, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % (2 * GGML_SYCL_DMMV_X) == 0);
+
+    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const sycl::range<3> block_nums(1, 1, block_num_y);
+    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+
+    stream->parallel_for(
+        sycl::nd_range<3>(block_nums * block_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) +
+                            item_ct1.get_local_id(1);
+            if (row >= nrows) {
+                return;
+            }
+
+            const int lane = item_ct1.get_local_id(2);
+            constexpr int iter_stride = 2 * GGML_SYCL_DMMV_X;
+            constexpr int vals_per_iter = iter_stride / WARP_SIZE;
+            const sycl::ext::oneapi::bfloat16 * x =
+                static_cast<const sycl::ext::oneapi::bfloat16 *>(vx);
+            float sum = 0.0f;
+
+            for (int i = 0; i < ncols; i += iter_stride) {
+                const int col = i + vals_per_iter * lane;
+#pragma unroll
+                for (int j = 0; j < vals_per_iter; ++j) {
+                    const int k = col + j;
+                    sum += static_cast<float>(x[row * ncols + k]) * y[k];
+                }
+            }
+
+            for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+                sum += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), sum, mask);
+            }
+
+            if (lane == 0) {
+                dst[row] = sum;
+            }
+        });
+}
+
 static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
                                           float *dst, const int ncols,
                                           const int nrows,
@@ -2309,6 +2357,24 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
     const int64_t ne00 = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
+#ifdef GGML_SYCL_DMMV_HAS_BF16
+    if (src0->type == GGML_TYPE_BF16 && src1_ncols == 1 &&
+        ((ne00 == 8192 && row_diff == 260) || (ne00 == 256 && row_diff == 8192))) {
+        const bool xmx = ggml_sycl_bf16_hc_dpas_matvec(src0_dd_i, src1_ddf_i, dst_dd_i,
+                                                       (int) row_diff, (int) ne00, stream);
+        if (xmx || !ggml_sycl_src1_f16_ok(dst)) {
+            if (!xmx) {
+                convert_mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i,
+                                                  (int) ne00, (int) row_diff, stream);
+            }
+            GGML_UNUSED(src1);
+            GGML_UNUSED(src1_ddq_i);
+            GGML_UNUSED(src1_padded_row_size);
+            GGML_UNUSED(ctx);
+            return;
+        }
+    }
+#endif
     // on some GPUs it is faster to convert src1 to half and to use half precision intrinsics
 #ifdef GGML_SYCL_F16
     ggml_sycl_pool_alloc<sycl::half> src1_dfloat_a(ctx.pool());

@@ -64,6 +64,13 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
     }
 }
 
+// BF16 HC decode matvec using the subgroup-8 BF16 XMX/DPAS combination. The F32
+// activation is represented as three BF16 components (hi + mid + lo), and all three
+// products accumulate into FP32. Returns false if the device lacks this combination
+// or the shape is not one of the Qwen4 HC projections.
+bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float * y,
+                                    int M, int K, dpct::queue_ptr stream);
+
 // dst[n*ldd + m] = sum_k dequant(src0)[m*K + k] * src1[n*K + k], src1 is F32, F16 or BF16.
 // The XMX combination is picked per call from the src1 type and its precision request src1_prec
 // (op_params[3], [TAG_GGML_PREC]); the accumulator is f32, which meets any request.

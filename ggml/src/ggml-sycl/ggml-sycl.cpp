@@ -162,7 +162,8 @@ int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
 
 #if GGML_SYCL_DNNL
-// ask oneDNN which matmul it picks for a small f16 problem
+// Ask oneDNN which implementation it selects for an f16 matmul. This capability
+// is also used by the f32 fallback, so keep it separate from the BF16 probe.
 static bool ggml_sycl_dnnl_detect_optimized_gemm(int device) {
     using dt = dnnl::memory::data_type;
 
@@ -185,16 +186,57 @@ static bool ggml_sycl_dnnl_detect_optimized_gemm(int device) {
             return true;
         }
 
-        GGML_LOG_WARN("%s: oneDNN has no optimized matmul for device %d (picks %s), using SYCL kernels\n",
+        GGML_LOG_WARN("%s: oneDNN has no optimized FP16 matmul for device %d (picks %s),\n"
+                      "using SYCL/oneMKL paths where applicable\n",
                       __func__, device, impl.c_str());
     } catch (const std::exception & e) {
-        GGML_LOG_WARN("%s: oneDNN matmul probe failed on device %d (%s), using SYCL kernels\n",
+        GGML_LOG_WARN("%s: FP16 oneDNN matmul probe failed on device %d (%s)\n",
                       __func__, device, e.what());
     }
 
     return false;
 }
-#endif
+
+#if defined(GGML_SYCL_HAS_BF16)
+// BF16 is dispatched independently: FP16 support is not a reliable proxy for
+// the BF16 primitive implementation selected by oneDNN.
+static bool ggml_sycl_dnnl_detect_optimized_bf16_gemm(int device) {
+    using dt = dnnl::memory::data_type;
+
+    try {
+        const dnnl::memory::dims dims    = { 1, 64, 64 };
+        const dnnl::memory::dims strides = { 64 * 64, 64, 1 };
+
+        dnnl::primitive_attr attr;
+        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+
+        const auto & q   = dpct::dev_mgr::instance().get_device(device).default_queue();
+        const auto   eng = dnnl::sycl_interop::make_engine(q.get_device(), q.get_context());
+        const auto   pd  = dnnl::matmul::primitive_desc(eng,
+                                                        dnnl::memory::desc(dims, dt::bf16, strides),
+                                                        dnnl::memory::desc(dims, dt::bf16, strides),
+                                                        dnnl::memory::desc(dims, dt::f32, strides), attr);
+
+        const std::string impl = pd.impl_info_str();
+        if (impl.find("ref") == std::string::npos) {
+            GGML_LOG_INFO("%s: oneDNN BF16 matmul device %d selects %s\n",
+                          __func__, device, impl.c_str());
+            return true;
+        }
+
+        GGML_LOG_WARN("%s: oneDNN has no optimized BF16 matmul for device %d (picks %s);\n"
+                      "BF16 weights will use the non-BF16 oneDNN/SYCL fallback\n",
+                      __func__, device, impl.c_str());
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("%s: BF16 oneDNN matmul probe failed on device %d (%s);\n"
+                      "BF16 weights will use the non-BF16 oneDNN/SYCL fallback\n",
+                      __func__, device, e.what());
+    }
+
+    return false;
+}
+#endif // GGML_SYCL_HAS_BF16
+#endif // GGML_SYCL_DNNL
 
 static ggml_sycl_device_info ggml_sycl_init() {
     GGML_SYCL_DEBUG("[SYCL] call ggml_sycl_init\n");
@@ -256,6 +298,10 @@ static ggml_sycl_device_info ggml_sycl_init() {
         info.devices[i].opt_feature.reorder = device.ext_oneapi_architecture_is(syclex::arch_category::intel_gpu);
 #if GGML_SYCL_DNNL
         info.devices[i].opt_feature.onednn_optimized_gemm = ggml_sycl_dnnl_detect_optimized_gemm(i);
+#if defined(GGML_SYCL_HAS_BF16)
+        info.devices[i].opt_feature.onednn_optimized_bf16_gemm =
+            ggml_sycl_dnnl_detect_optimized_bf16_gemm(i);
+#endif
 #endif
         info.devices[i].smpbo = prop.get_local_mem_size();
         info.devices[i].warp_size = WARP_SIZE;
@@ -3281,9 +3327,11 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #endif
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
-    // Fast path for bf16 src0
+    // Fast path for BF16 src0. Do not use the FP16 capability probe here:
+    // oneDNN may select a reference implementation for BF16 on a device where
+    // its FP16 matmul is optimized.
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
-        ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
+        ggml_sycl_dnnl_has_optimized_bf16_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1]) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
@@ -5118,14 +5166,48 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
 }
 
 
+// The Qwen4 HC projections use two fixed BF16 matrix-vector shapes. Their up-projection
+// requests F32 activation precision, which the existing BF16 DMMV path cannot honour because
+// it converts activations to F16. Keep this narrowly scoped to the known HC shapes.
+static bool can_use_bf16_hc_f32_matvec(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+#if defined(GGML_SYCL_HAS_BF16)
+    const bool hc_shape = (src0->ne[0] == 8192 && src0->ne[1] == 260) ||
+                          (src0->ne[0] == 256  && src0->ne[1] == 8192);
+    return src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && hc_shape &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[1] == 1 && src1->ne[2] == 1 &&
+           src1->ne[3] == 1 && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+           !ggml_sycl_src1_f16_ok(dst);
+#else
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     // The F16/BF16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
     // a multiple of 2*DMMV_X. Quantized types use block-structured kernels that only
     // need ne[0] % DMMV_X == 0.
     const int64_t dmmv_x_required = (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) ?
                                     2*GGML_SYCL_DMMV_X : GGML_SYCL_DMMV_X;
-    return ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1;
+    const bool shape_ok = ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 &&
+                          dst->type == GGML_TYPE_F32 && src0->ne[0] % dmmv_x_required == 0 &&
+                          src1->ne[1] == 1;
+    if (!shape_ok) {
+        return false;
+    }
+
+#ifdef GGML_SYCL_F16
+    // Most DMMV kernels rely on converting the activation to F16. BF16 HC matvecs
+    // with an explicit F32 precision request instead use the direct F32-accumulating
+    // kernel in dmmv.cpp.
+    if (!ggml_sycl_src1_f16_ok(dst)) {
+        return can_use_bf16_hc_f32_matvec(src0, src1, dst);
+    }
+#endif
+    return true;
 }
 
 // reordered weights of the types in ggml_sycl_xmx_supports_type() take the XMX kernel for wider batches
@@ -5202,11 +5284,6 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
-#ifdef GGML_SYCL_F16
-    // dmmv may convert src1 to f16 in this build [TAG_GGML_PREC]
-    use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
-#endif
-
     bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
 
     bool use_mul_mat_q = can_use_mul_mat_q(src0, src1, dst);
@@ -8913,6 +8990,8 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // ggml_sycl_op_mul_mat_sycl() is the last resort of the dispatch and the only user of oneDNN.
     // The reorder decision that ggml_sycl_mul_mat() makes between DMMV and MMVQ is left out here:
     // neither uses a library.
+    // The shared DMMV predicate is precision-aware: it also covers the direct F32-activation
+    // BF16 HC matvec path, so those nodes are graph-safe and must not be classified as oneDNN.
     if (can_use_dequantize_mul_mat_vec(src0, src1, dst) || can_use_mul_mat_vec_q(device, src0, src1, dst) ||
         can_use_mul_mat_q(src0, src1, dst)) {
         return false;
@@ -8921,7 +9000,11 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // the branch order below follows ggml_sycl_op_mul_mat_sycl(); graphs are single device only, so
     // row_diff == src0->ne[1] and src1_ncols == src1->ne[1] there
 #if defined(GGML_SYCL_HAS_BF16)
-    if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0)) {
+    // Match the BF16 branch in ggml_sycl_op_mul_mat_sycl(): use oneDNN only
+    // when the BF16-specific probe confirmed a non-reference implementation.
+    // Otherwise dispatch falls through to the F32 conversion path below.
+    if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0) &&
+        src0->ne[1] == dst->ne[0] && ggml_sycl_dnnl_has_optimized_bf16_gemm(device)) {
         return true;
     }
 #endif
@@ -8933,7 +9016,7 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 #endif
     // the F32 branch only uses oneDNN for large GEMMs and calls oneMKL directly otherwise
     const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
-    return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS;
+    return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS && ggml_sycl_dnnl_has_optimized_gemm(device);
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(dst);
