@@ -492,7 +492,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // rather than quantized: far more precise and, read by every row, half the f32 size; larger batches keep
     // the backend's batched product (see the gate below)
     const auto allow_f16 = [nt](ggml_tensor * mm) {
-        if (mm->op == GGML_OP_MUL_MAT && nt <= 8) {
+        if (mm->op != GGML_OP_MUL_MAT) {
+            return;
+        }
+        // Match the engine's native BF16 HC contract: keep the activation in
+        // FP32 for BF16 projections. The BF16 weights themselves are unchanged.
+        if (mm->src[0]->type == GGML_TYPE_BF16) {
+            ggml_prec_set_src(mm, GGML_PREC_F32, 1);
+        } else if (nt <= 8) {
+            // Preserve the existing decode bandwidth optimisation for other
+            // low-rank weight formats.
             ggml_prec_set_src(mm, GGML_PREC_F16, 1);
         }
     };

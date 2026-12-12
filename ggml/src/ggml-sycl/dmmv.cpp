@@ -4,6 +4,8 @@
 #include "fused-gemm.hpp"
 #include "presets.hpp"
 
+#include <cstdint>
+
 #if defined(__INTEL_LLVM_COMPILER)
     #if __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
         #include <sycl/ext/oneapi/bfloat16.hpp>
@@ -288,6 +290,140 @@ static void convert_mul_mat_vec_bf16_f32_sycl(const void * vx, const float * y,
                 dst[row] = sum;
             }
         });
+}
+
+// Engine-style BF16 HC MMVF: one workgroup per output row, with multiple
+// subgroups sharing a long reduction. BF16 weights are loaded as packed pairs,
+// converted exactly to FP32, and multiplied by the original FP32 activations
+// using the same ordered FMAs as the engine's bf16_gemv_fp32_mmvf kernel.
+// This is the default for the two Qwen4 HC projections; the specialised
+// subgroup-8 DPAS path remains available through GGML_SYCL_BF16_HC_DPAS=1.
+// It deliberately does not convert activations to FP16/BF16 or alter weights.
+static __dpct_inline__ float ggml_sycl_bf16_bits_to_f32(const uint16_t value) {
+    return sycl::bit_cast<float>(static_cast<uint32_t>(value) << 16);
+}
+
+static __dpct_inline__ float ggml_sycl_bf16_hc_warp_sum(float value,
+                                                         const sycl::nd_item<3> & item) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        value += dpct::permute_sub_group_by_xor(item.get_sub_group(), value, offset);
+    }
+    return value;
+}
+
+template <int BLOCK_SIZE>
+static void ggml_sycl_bf16_hc_mmvf_kernel(const float * x, const uint16_t * w,
+                                          float * y, const int n_in,
+                                          const sycl::nd_item<3> & item) {
+    const int tid = item.get_local_id(2);
+    const int row_id = item.get_group(2);
+    const uint32_t * weights2 = reinterpret_cast<const uint32_t *>(w + (size_t) row_id * n_in);
+    const sycl::float2 * inputs2 = reinterpret_cast<const sycl::float2 *>(x);
+
+    if constexpr (BLOCK_SIZE > WARP_SIZE) {
+        auto & partials = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
+        if (tid < WARP_SIZE) {
+            partials[tid] = 0.0f;
+        }
+        item.barrier(sycl::access::fence_space::local_space);
+
+        float acc = 0.0f;
+        for (int pair = tid; pair < n_in / 2; pair += BLOCK_SIZE) {
+            const uint32_t packed = weights2[pair];
+            const sycl::float2 input = inputs2[pair];
+            const float w0 = ggml_sycl_bf16_bits_to_f32(static_cast<uint16_t>(packed));
+            const float w1 = ggml_sycl_bf16_bits_to_f32(static_cast<uint16_t>(packed >> 16));
+            acc = sycl::fma(w0, input.x(), acc);
+            acc = sycl::fma(w1, input.y(), acc);
+        }
+        acc = ggml_sycl_bf16_hc_warp_sum(acc, item);
+
+        if ((tid & (WARP_SIZE - 1)) == 0) {
+            partials[tid / WARP_SIZE] = acc;
+        }
+        item.barrier(sycl::access::fence_space::local_space);
+        if (tid < WARP_SIZE) {
+            acc = ggml_sycl_bf16_hc_warp_sum(partials[tid], item);
+        }
+        if (tid == 0) {
+            y[row_id] = acc;
+        }
+    } else {
+        float acc = 0.0f;
+        for (int pair = tid; pair < n_in / 2; pair += BLOCK_SIZE) {
+            const uint32_t packed = weights2[pair];
+            const sycl::float2 input = inputs2[pair];
+            const float w0 = ggml_sycl_bf16_bits_to_f32(static_cast<uint16_t>(packed));
+            const float w1 = ggml_sycl_bf16_bits_to_f32(static_cast<uint16_t>(packed >> 16));
+            acc = sycl::fma(w0, input.x(), acc);
+            acc = sycl::fma(w1, input.y(), acc);
+        }
+        acc = ggml_sycl_bf16_hc_warp_sum(acc, item);
+        if (tid == 0) {
+            y[row_id] = acc;
+        }
+    }
+}
+
+static int ggml_sycl_bf16_hc_mmvf_block_size(const int n_in) {
+    // Same adaptive policy as the engine: increase the number of warps per
+    // output row until the serial pair count per lane stops decreasing.
+    int best = WARP_SIZE;
+    int64_t best_iterations = (n_in + 2 * WARP_SIZE - 1) / (2 * WARP_SIZE);
+    for (int candidate = 2 * WARP_SIZE; candidate <= 256; candidate += WARP_SIZE) {
+        const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
+        if (iterations < best_iterations) {
+            best_iterations = iterations;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+template <int BLOCK_SIZE>
+static void ggml_sycl_bf16_hc_mmvf_launch(const void * weights, const float * x,
+                                          float * y, const int n_in,
+                                          const int n_out, dpct::queue_ptr stream) {
+    const uint16_t * w = static_cast<const uint16_t *>(weights);
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, n_out) * sycl::range<3>(1, 1, BLOCK_SIZE),
+                          sycl::range<3>(1, 1, BLOCK_SIZE)),
+        [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            ggml_sycl_bf16_hc_mmvf_kernel<BLOCK_SIZE>(x, w, y, n_in, item);
+        });
+}
+
+static bool ggml_sycl_bf16_hc_mmvf(const void * weights, const float * x,
+                                    float * y, const int n_in, const int n_out,
+                                    dpct::queue_ptr stream) {
+    if (weights == nullptr || x == nullptr || y == nullptr || stream == nullptr ||
+        n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 ||
+        (reinterpret_cast<std::uintptr_t>(weights) & 3u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(x) & 7u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(y) & 3u) != 0) {
+        return false;
+    }
+
+    switch (ggml_sycl_bf16_hc_mmvf_block_size(n_in)) {
+        case 128:
+            ggml_sycl_bf16_hc_mmvf_launch<128>(weights, x, y, n_in, n_out, stream);
+            return true;
+        case 256:
+            ggml_sycl_bf16_hc_mmvf_launch<256>(weights, x, y, n_in, n_out, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The engine's BF16 MMVF is the default HC implementation. Keep the existing
+// Intel DPAS implementation available for targeted A/B testing because its
+// relative performance depends on the Arc generation and compiler/runtime.
+static bool ggml_sycl_bf16_hc_use_dpas() {
+    static const int enabled = ggml_sycl_get_env("GGML_SYCL_BF16_HC_DPAS", 0);
+    return enabled != 0;
 }
 
 static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
@@ -2360,10 +2496,25 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 #ifdef GGML_SYCL_DMMV_HAS_BF16
     if (src0->type == GGML_TYPE_BF16 && src1_ncols == 1 &&
         ((ne00 == 8192 && row_diff == 260) || (ne00 == 256 && row_diff == 8192))) {
-        const bool xmx = ggml_sycl_bf16_hc_dpas_matvec(src0_dd_i, src1_ddf_i, dst_dd_i,
-                                                       (int) row_diff, (int) ne00, stream);
-        if (xmx || !ggml_sycl_src1_f16_ok(dst)) {
-            if (!xmx) {
+        if (!ggml_sycl_src1_f16_ok(dst)) {
+            // Match the engine's native HC implementation by default. The XMX
+            // variant remains selectable for device/compiler-specific A/B tests.
+            const bool xmx = ggml_sycl_bf16_hc_use_dpas() &&
+                ggml_sycl_bf16_hc_dpas_matvec(src0_dd_i, src1_ddf_i, dst_dd_i,
+                                              (int) row_diff, (int) ne00, stream);
+            const bool mmvf = !xmx && ggml_sycl_bf16_hc_mmvf(
+                src0_dd_i, src1_ddf_i, dst_dd_i, (int) ne00, (int) row_diff, stream);
+            if (xmx) {
+                GGML_SYCL_DEBUG("[SYCL] BF16 HC: XMX/DPAS selected (M=%lld, K=%lld)\n",
+                                (long long) row_diff, (long long) ne00);
+            } else if (mmvf) {
+                GGML_SYCL_DEBUG("[SYCL] BF16 HC: engine-style FP32 MMVF selected (M=%lld, K=%lld, WG=%d, SG=%d)\n",
+                                (long long) row_diff, (long long) ne00,
+                                ggml_sycl_bf16_hc_mmvf_block_size((int) ne00), WARP_SIZE);
+            } else {
+                // Last-resort compatibility path for unusual alignment/geometry.
+                GGML_SYCL_DEBUG("[SYCL] BF16 HC: generic F32 fallback selected (M=%lld, K=%lld)\n",
+                                (long long) row_diff, (long long) ne00);
                 convert_mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i,
                                                   (int) ne00, (int) row_diff, stream);
             }
