@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 #include "llama-impl.h"
@@ -889,13 +890,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         ggml_tensor * gather_mask, bool gather, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos,
         ggml_tensor * pool_end_t, ggml_tensor * cell_pos_t, ggml_tensor * tok_pos_t, ggml_tensor * tok_rank_t,
-        ggml_tensor * layout_meta, bool store_only) const {
+        ggml_tensor * layout_meta, bool layout_on_device, bool store_only) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    // the pool tables built on the device (kpool_layout_on_device): only their metadata is filled here
-    const bool on_device = layout_meta != nullptr;
+    // Device layout generation and fixed graph capacity are independent. A fixed graph can still carry
+    // layout_meta for the live-count consumers while its pool tables are built on the host.
+    GGML_ASSERT(!layout_on_device || layout_meta != nullptr);
+    if (layout_meta != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(layout_meta->buffer) && ggml_nelements(layout_meta) == 4);
+    }
     // store_only: a graph that only writes the keys (pooled ones included) has no selection, hence no tables, masks or
     // tail; only the blocks to re-pool are filled
-    const bool no_tables = on_device || store_only;
+    const bool no_tables = layout_on_device || store_only;
     GGML_ASSERT(no_tables || ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(no_tables || ggml_backend_buffer_is_host(pool_idxs->buffer));
     GGML_ASSERT(pool_mask == nullptr || ggml_backend_buffer_is_host(pool_mask->buffer));
@@ -903,6 +908,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const uint32_t kpool = mem->get_kpool();
     const uint32_t n_kv  = get_idx()->get_n_kv();
+    // A fixed-capacity QSA graph's cell_pos input spans the whole cache, not only the current padded KV prefix.
+    const uint32_t n_cell_pos = cell_pos_t ? (uint32_t) cell_pos_t->ne[0] : n_kv;
 
     const auto & st  = kpool_cur();
     const auto & lay = mem->kpool_layout_get();
@@ -915,8 +922,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    // a fixed graph (kpool_fixed) has the tables of every pool the cache can hold, built on the device
-    GGML_ASSERT(store_only || n_pool == kpool_pad(st.n_pool_real) || (layout_meta != nullptr && n_pool > st.n_pool_real));
+    // Fixed graphs have tables for every pool the cache can hold; dynamic graphs use the padded live count.
+    // Host-built fixed tables carry sentinel-padded entries beyond the live pool count.
+    GGML_ASSERT(store_only || n_pool >= kpool_pad(st.n_pool_real));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask == nullptr || (pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens));
     // the tail may be wider than kpool - 1: the extra slots pad the selection and stay empty (sentinel)
@@ -1013,7 +1021,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
         const bool inert = !gather && n_stream_kv > 1 && !seq_in_ub[s];
 
-        // on the device the tables need only the new pools, the last ones there (kpool_layout_on_device)
+        // Device-built tables need only the new pools, the last ones there (kpool_layout_on_device).
         size_t pi0 = 0;
         if (no_tables) {
             pi0 = sq.pools.size();
@@ -1120,15 +1128,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
-    if (on_device) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(layout_meta->buffer) && ggml_nelements(layout_meta) == 4);
+    if (layout_meta != nullptr) {
         const llama_seq_id s0 = ubatch->seq_id[0][0];
         int32_t * meta = (int32_t *) layout_meta->data;
         meta[0] = (int32_t) lay.seqs[s0].pos_min;
         meta[1] = (int32_t) n_pool_real;
         meta[2] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
         meta[3] = sentinel;
-    } else {
+    }
+    if (!layout_on_device) {
         for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
             pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
             for (uint32_t k = 0; k < kpool; ++k) {
@@ -1172,8 +1180,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         GGML_ASSERT(pool_end_t->ne[0] == (int64_t) n_pool && tok_pos_t->ne[0] == (int64_t) n_tokens &&
                     tok_rank_t->ne[0] == (int64_t) n_tokens && cell_pos_t->ne[0] >= (int64_t) n_kv);
         const llama_seq_id s0 = ubatch->seq_id[0][0];
-        int32_t * pe = on_device ? nullptr : (int32_t *) pool_end_t->data;
-        for (uint32_t ip = 0; ip < n_pool && !on_device; ++ip) {
+        int32_t * pe = layout_on_device ? nullptr : (int32_t *) pool_end_t->data;
+        for (uint32_t ip = 0; ip < n_pool && !layout_on_device; ++ip) {
             if (ip >= pool_end.size()) {
                 pe[ip] = -1;
             } else if (by_order) {
@@ -1196,9 +1204,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         } else if (cells.get_used() == cells.seq_pos_get(s0).size()) {
             // every used cell carries s0: the positions as they are (-1 for an empty cell)
             static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos is 32 bits");
-            memcpy(cp, cells.pos_data(), (size_t) n_kv * sizeof(int32_t));
+            memcpy(cp, cells.pos_data(), (size_t) n_cell_pos * sizeof(int32_t));
         } else {
-            for (uint32_t j = 0; j < n_kv; ++j) {
+            for (uint32_t j = 0; j < n_cell_pos; ++j) {
                 cp[j] = !cells.is_empty(j) && cells.seq_has(j, s0) ? (int32_t) cells.pos_get(j) : -1;
             }
         }
@@ -1248,21 +1256,37 @@ ggml_tensor * llama_memory_hybrid_idx_context::get_cell_pos_dev() const {
 
 bool llama_memory_hybrid_idx_context::kpool_fixed(const llama_ubatch & ubatch) const {
     static const bool enabled = !getenv("LLAMA_QSA_FIXED") || atoi(getenv("LLAMA_QSA_FIXED")) != 0;
-    // past the context where the indexer selects (more complete pools than its top-k): below, every cell is attended,
-    // which the plain causal attention does for a few cells (the graph changes shape once, at that point)
+    // Past the context where the indexer selects (more complete pools than its top-k), use cache-capacity tables.
+    // Do not make fixed capacity depend on kpool_layout_on_device(): multimodal positions can invalidate that fast
+    // layout builder without invalidating the fixed-capacity graph; the host table builder handles that layout.
     const uint32_t kpool = mem->get_kpool();
-    return enabled && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS && get_cell_pos_dev() != nullptr &&
-           kpool > 0 && kpool_cur().n_pool_real > mem->get_indexer_top_k() / kpool && kpool_layout_on_device(ubatch);
+    return enabled && ubatch.n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS && kpool_cell_pos_on_device(ubatch) &&
+           kpool > 0 && kpool_cur().n_pool_real > mem->get_indexer_top_k() / kpool;
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_fixed() const {
     return kpool_pad(mem->get_mem_idx()->get_size() / mem->get_kpool());
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_n_kv_fixed() const {
+    return mem->get_mem_idx()->get_size();
+}
+
 bool llama_memory_hybrid_idx_context::kpool_layout_on_device(const llama_ubatch & ubatch) const {
     static const bool enabled = !getenv("LLAMA_QSA_DEVICE_LAYOUT") || atoi(getenv("LLAMA_QSA_DEVICE_LAYOUT")) != 0;
-    if (!enabled || !kpool_pos_mode(ubatch) || ubatch.n_tokens == 0) {
+    if (!enabled || !kpool_pos_mode(ubatch) || ubatch.n_tokens == 0 || get_cell_pos_dev() == nullptr) {
         return false;
+    }
+    // SYCL does not implement the QSA pool-layout modes; supports_op() rejects them and the graph falls back to CPU.
+    // Build these tables from the host memory layout instead, so a multimodal position layout does not change the
+    // graph's pool-table producer during a conversation.
+    ggml_tensor * cell_pos_dev = get_cell_pos_dev();
+    if (cell_pos_dev != nullptr && cell_pos_dev->buffer != nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cell_pos_dev->buffer));
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "SYCL") == 0) {
+            return false;
+        }
     }
     const uint32_t     kpool = mem->get_kpool();
     const llama_seq_id s0    = ubatch.seq_id[0][0];
@@ -1299,4 +1323,17 @@ bool llama_memory_hybrid_idx_context::kpool_layout_on_device(const llama_ubatch 
 
 bool llama_memory_hybrid_idx_context::kpool_pos_mode(const llama_ubatch & ubatch) const {
     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_mem_idx()->get_n_stream() == 1 && ubatch.n_seqs_unq == 1;
+}
+
+bool llama_memory_hybrid_idx_context::kpool_cell_pos_on_device(const llama_ubatch & ubatch) const {
+    if (get_cell_pos_dev() == nullptr || !kpool_pos_mode(ubatch) || ubatch.n_tokens == 0) {
+        return false;
+    }
+    const llama_seq_id s0 = ubatch.seq_id[0][0];
+    const auto & cells = mem->get_mem_idx()->get_cells(s0);
+    const auto & sp = cells.seq_pos_get(s0);
+    const auto & sq = mem->kpool_layout_get().seqs[s0];
+    // The device vector contains positions, not sequence IDs. It is safe as a per-sequence causal mask only when
+    // every occupied cell belongs to this sequence and no pool is shared. Position contiguity is not required.
+    return !sp.empty() && cells.get_used() == sp.size() && !sq.shared;
 }

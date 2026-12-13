@@ -112,6 +112,7 @@ static void k_get_rows_float(
             /*size_t s0,*/ size_t s1, size_t s2, size_t s3,
             /*size_t nb00,*/ size_t nb01, size_t nb02, size_t nb03,
             size_t s10, size_t s11, size_t s12,
+            const int32_t * n_live,
             const sycl::nd_item<3> &item_ct1/*, size_t s13*/) {
 
     const int i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
@@ -129,9 +130,16 @@ static void k_get_rows_float(
         return;
     }
 
-    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
-
     dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+
+    // QSA's fixed-capacity pooled-key gather has a 1D index vector. Clear the inactive suffix without reading
+    // the cache rows; the following Lightning Indexer also honours this live count and never scores these rows.
+    if (n_live != nullptr && i10 >= (n_live[0] > 0 ? n_live[0] : 0)) {
+        dst_row[i00] = (dst_t) 0;
+        return;
+    }
+
+    const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
     const src0_t * src0_row = (const src0_t *)((const char *)src0 + i01*nb01 + i11*nb02 + i12*nb03);
 
     dst_row[i00] = src0_row[i00];
@@ -338,7 +346,7 @@ template <typename src0_t, typename dst_t>
 static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                 const ggml_tensor *src1, ggml_tensor *dst,
                                 const src0_t *src0_dd, const int32_t *src1_dd,
-                                dst_t *dst_dd, queue_ptr stream) {
+                                dst_t *dst_dd, const int32_t * n_live, queue_ptr stream) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -365,7 +373,7 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) {
                 k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
-                                 s3, nb01, nb02, nb03, s10, s11, s12, item_ct1);
+                                 s3, nb01, nb02, nb03, s10, s11, s12, n_live, item_ct1);
             });
     }
 
@@ -460,6 +468,14 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
 
     const int32_t * src1_i32 = (const int32_t *) dst->src[1]->data;
+    const ggml_tensor * lc = dst->src[GGML_LIVE_COUNT_SRC];
+    const int32_t * n_live = lc ? (const int32_t *) lc->data +
+        ggml_get_op_params_i32(dst, GGML_LIVE_COUNT_PARAM) : nullptr;
+    if (n_live != nullptr) {
+        GGML_ASSERT(dst->src[1]->ne[1] == 1 && dst->src[1]->ne[2] == 1 && dst->src[1]->ne[3] == 1);
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F16 || dst->src[0]->type == GGML_TYPE_BF16 ||
+                    dst->src[0]->type == GGML_TYPE_F32 || dst->src[0]->type == GGML_TYPE_I32);
+    }
     // a weight shared with MUL_MAT (e.g. tied embeddings) can be in reorder layout
     const bool src0_reordered = dst->src[0]->extra &&
         ((const ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
@@ -467,19 +483,19 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     switch (dst->src[0]->type) {
         case GGML_TYPE_F16:
             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const sycl::half *)dst->src[0]->data,
-                                src1_i32, (float *)dst->data, ctx.stream());
+                                src1_i32, (float *)dst->data, n_live, ctx.stream());
             break;
         case GGML_TYPE_BF16:
             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const sycl::ext::oneapi::bfloat16 *)dst->src[0]->data,
-                                src1_i32, (float *)dst->data, ctx.stream());
+                                src1_i32, (float *)dst->data, n_live, ctx.stream());
             break;
         case GGML_TYPE_F32:
             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
-            src1_i32, (float *)dst->data, ctx.stream());
+            src1_i32, (float *)dst->data, n_live, ctx.stream());
             break;
         case GGML_TYPE_I32:
             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const int32_t *)dst->src[0]->data,
-            src1_i32, (int32_t *)dst->data, ctx.stream());
+            src1_i32, (int32_t *)dst->data, n_live, ctx.stream());
             break;
         case GGML_TYPE_Q1_0:
             get_rows_sycl<QK1_0, 1, dequantize_q1_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,

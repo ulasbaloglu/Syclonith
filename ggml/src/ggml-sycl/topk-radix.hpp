@@ -21,4 +21,5 @@ void ggml_sycl_top_k_radix(
     const int64_t   ncols,
     const int64_t   nrows,
     const int       k,
+    const int32_t * n_live,
     dpct::queue_ptr main_stream);

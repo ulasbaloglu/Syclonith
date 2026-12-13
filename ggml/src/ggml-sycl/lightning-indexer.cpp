@@ -1,6 +1,9 @@
 #include "lightning-indexer.hpp"
 #include "dequantize.hpp"
 
+#include <algorithm>
+#include <limits>
+
 static void lightning_indexer_f32_sycl(
         const char * q, const char * k, const char * w, const char * m, float * dst,
         int64_t n_embd, int64_t n_head, int64_t n_batch, int64_t n_stream, int64_t n_kv,
@@ -10,7 +13,7 @@ static void lightning_indexer_f32_sycl(
         int64_t nbw1, int64_t nbw3,
         int64_t nbm1, int64_t nbm3,
         int64_t nb1, int64_t nb3,
-        ggml_type k_type,
+        ggml_type k_type, const int32_t * n_live,
         queue_ptr stream) {
 
     constexpr int64_t LANES = WARP_SIZE;
@@ -37,6 +40,16 @@ static void lightning_indexer_f32_sycl(
             const int64_t i_kv     = row % n_kv;
             const int64_t i_batch  = i_bs / n_stream;
             const int64_t i_stream = i_bs % n_stream;
+            const int64_t n_kv_live = n_live ?
+                std::min<int64_t>(n_kv, std::max<int64_t>(n_live[0], 0)) : n_kv;
+
+            if (i_kv >= n_kv_live) {
+                if (lane == 0) {
+                    const int64_t dst_idx = i_kv + i_batch*(nb1/sizeof(float)) + i_stream*(nb3/sizeof(float));
+                    dst[dst_idx] = -std::numeric_limits<float>::infinity();
+                }
+                return;
+            }
 
             // load K row slice into registers (row is contiguous, nbk0 == type size)
             const char * k_base = k + i_kv*nbk2 + i_stream*nbk3;
@@ -150,6 +163,8 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * lc = dst->src[GGML_LIVE_COUNT_SRC];
+    const int32_t * n_live = lc ? (const int32_t *) lc->data + ggml_get_op_params_i32(dst, GGML_LIVE_COUNT_PARAM) : nullptr;
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
@@ -192,6 +207,6 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
             nbw1, nbw3,
             nbm1, nbm3,
             nb1, nb3,
-            k->type,
+            k->type, n_live,
             ctx.stream());
 }

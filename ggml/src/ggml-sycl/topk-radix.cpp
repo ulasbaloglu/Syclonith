@@ -29,9 +29,9 @@ static constexpr int SYCL_TOP_K_RADIX_BUCKETS    = 1 << SYCL_TOP_K_RADIX_BITS;
 // bounds the atomic serialisation on tie-heavy rows.
 static constexpr int SYCL_TOP_K_RADIX_HIST_COPIES = 8;
 static constexpr int SYCL_TOP_K_RADIX_HIST_SIZE   = SYCL_TOP_K_RADIX_BUCKETS * SYCL_TOP_K_RADIX_HIST_COPIES;
-// Past the histogram: pivot digit, pivot bucket count, remaining need, then the two
-// emit counters.
-static constexpr int SYCL_TOP_K_RADIX_SLM_WORDS   = SYCL_TOP_K_RADIX_HIST_SIZE + 5;
+// Past the histogram: pivot digit, pivot bucket count, remaining need, two emit counters,
+// and the number of live columns.
+static constexpr int SYCL_TOP_K_RADIX_SLM_WORDS   = SYCL_TOP_K_RADIX_HIST_SIZE + 6;
 
 // Larger float <=> larger key. The reference comparator is a plain float '>', under which
 // -0.0 and +0.0 tie, so -0.0 is folded onto +0.0 first. NaN has no defined order in the
@@ -50,6 +50,7 @@ static void top_k_radix_select_f32(
     int32_t *       dst_idx,
     const int       ncols,
     const int       k,
+    const int32_t * n_live,
     uint32_t *      slm,
     const sycl::nd_item<1> & item_ct1
 ) {
@@ -66,10 +67,19 @@ static void top_k_radix_select_f32(
     uint32_t * s_need   = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 2;
     uint32_t * s_cnt_gt = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 3;
     uint32_t * s_cnt_eq = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 4;
+    uint32_t * s_ncols  = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 5;
 
     if (tid == 0) {
         *s_cnt_gt = 0;
         *s_cnt_eq = 0;
+        if (n_live != nullptr) {
+            *s_ncols = (uint32_t) std::min(ncols, std::max(k, (int) n_live[0]));
+        }
+    }
+    int ncols_live = ncols;
+    if (n_live != nullptr) {
+        sycl::group_barrier(item_ct1.get_group());
+        ncols_live = (int) *s_ncols;
     }
 
     const int copy = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
@@ -84,7 +94,7 @@ static void top_k_radix_select_f32(
         }
         sycl::group_barrier(item_ct1.get_group());
 
-        for (int col = tid; col < ncols; col += block_size) {
+        for (int col = tid; col < ncols_live; col += block_size) {
             const uint32_t key = top_k_radix_key(src[col]);
             if ((key & mask) == prefix) {
                 const uint32_t bucket = (key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1);
@@ -133,7 +143,7 @@ static void top_k_radix_select_f32(
     // columns fill the tail. Both counters live in SLM since the whole row is this group.
     const uint32_t base_eq = (uint32_t) k - need;
 
-    for (int col = tid; col < ncols; col += block_size) {
+    for (int col = tid; col < ncols_live; col += block_size) {
         const uint32_t kp = top_k_radix_key(src[col]) & mask;
         if (kp > prefix) {
             const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
@@ -154,6 +164,7 @@ static void top_k_radix_f32_sycl(
     const int64_t ncols,
     const int64_t nrows,
     const int k,
+    const int32_t * n_live,
     dpct::queue_ptr main_stream
 ) {
     GGML_ASSERT(ncols <= INT32_MAX);
@@ -177,7 +188,7 @@ static void top_k_radix_f32_sycl(
 
                 top_k_radix_select_f32(
                     src + (int64_t) row * ncols, dst_indices + (int64_t) row * k,
-                    (int) ncols, k,
+                    (int) ncols, k, n_live,
                     slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                     item_ct1);
             });
@@ -520,12 +531,19 @@ void ggml_sycl_top_k_radix(
     const int64_t   ncols,
     const int64_t   nrows,
     const int       k,
+    const int32_t * n_live,
     dpct::queue_ptr main_stream
 ) {
+    if (n_live != nullptr) {
+        // The live width changes during fixed-graph replay, so the grid cannot be sized on the host.
+        top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, n_live, main_stream);
+        return;
+    }
+
     const int nparts = top_k_radix_split_groups(ctx.device, ncols, nrows);
     if (nparts > 1) {
         top_k_radix_split_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, main_stream);
     } else {
-        top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, main_stream);
+        top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nullptr, main_stream);
     }
 }

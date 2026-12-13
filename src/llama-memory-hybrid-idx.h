@@ -232,12 +232,16 @@ public:
                          ggml_tensor * gather_mask, bool gather, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
                          ggml_tensor * pool_end = nullptr, ggml_tensor * cell_pos = nullptr, ggml_tensor * tok_pos = nullptr,
-                         ggml_tensor * tok_rank = nullptr, ggml_tensor * layout_meta = nullptr, bool store_only = false) const;
+                         ggml_tensor * tok_rank = nullptr, ggml_tensor * layout_meta = nullptr,
+                         bool layout_on_device = false, bool store_only = false) const;
 
     // masks from positions are possible: one KV stream, one sequence in the ubatch. pool_end and tok_rank
     // then carry the order in which pools become visible (the rank of the pool's last member and of the
     // token in order mode, positions otherwise), cell_pos and tok_pos the causal test of the cells
     bool kpool_pos_mode(const llama_ubatch & ubatch) const;
+    // Whether the cached device cell-position vector represents only the ubatch's sequence. Unlike
+    // kpool_layout_on_device(), this does not require contiguous/aligned positions and is safe for M-RoPE images.
+    bool kpool_cell_pos_on_device(const llama_ubatch & ubatch) const;
 
     // the pool tables (pool_cells, pool_idxs, pool_end) can be built on the device from cell_pos (ggml_qsa_pool_layout):
     // positions mode (in order mode, positions from 0), a single sequence in the cache with contiguous positions, its pools the aligned
@@ -246,11 +250,13 @@ public:
     // LLAMA_QSA_DEVICE_LAYOUT=0: always on the host
     bool kpool_layout_on_device(const llama_ubatch & ubatch) const;
 
-    // the graph of a small ubatch (LLAMA_GRAPH_SMALL_MAX_TOKENS) independent of the context length, as a graph captured
-    // once is replayed: the pool tables sized for every pool the cache can hold (get_n_kpool_fixed) and the cells'
-    // positions for every cell, the live counts read on the device (layout_meta); needs the layout on the device
+    // The graph of a small ubatch (LLAMA_GRAPH_SMALL_MAX_TOKENS) uses cache-capacity pool tables once the
+    // indexer has enough live pools for sparse selection. This decision is independent of whether the pool
+    // tables can be generated on-device: fixed graphs use host-built tables when that layout is not supported.
+    // The fixed pool count is the cache capacity (get_n_kpool_fixed); layout_meta carries the live pool count.
     bool kpool_fixed(const llama_ubatch & ubatch) const;
     uint32_t get_n_kpool_fixed() const;
+    uint32_t get_n_kv_fixed() const;
 
     // see llama_memory_hybrid_idx::get_cell_pos_dev
     ggml_tensor * get_cell_pos_dev() const;
