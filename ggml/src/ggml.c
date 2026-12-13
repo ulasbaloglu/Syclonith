@@ -5770,8 +5770,14 @@ struct ggml_tensor * ggml_argsort_top_k(
 // ggml_top_k
 
 void ggml_set_live_count(struct ggml_tensor * op, struct ggml_tensor * count, int32_t index) {
-    GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER || op->op == GGML_OP_TOP_K);
+    GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER || op->op == GGML_OP_TOP_K || op->op == GGML_OP_GET_ROWS);
     GGML_ASSERT(count->type == GGML_TYPE_I32 && index >= 0 && index < ggml_nelements(count));
+    if (op->op == GGML_OP_GET_ROWS) {
+        // The live prefix applies to the row-index vector (dimension 0). This is used by QSA's fixed-capacity
+        // pooled-key gather; its only consumer is the live-count-aware Lightning Indexer.
+        GGML_ASSERT(op->src[1] != NULL && op->src[1]->type == GGML_TYPE_I32);
+        GGML_ASSERT(op->src[1]->ne[1] == 1 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1);
+    }
     op->src[GGML_LIVE_COUNT_SRC] = count;
     ggml_set_op_params_i32(op, GGML_LIVE_COUNT_PARAM, index);
 }

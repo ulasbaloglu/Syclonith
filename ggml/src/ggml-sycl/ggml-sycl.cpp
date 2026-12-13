@@ -3557,14 +3557,19 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     const int k = dst->ne[0];
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
+    const ggml_tensor * lc = dst->src[GGML_LIVE_COUNT_SRC];
+    const int32_t * n_live = lc ?
+        (const int32_t *) lc->data + ggml_get_op_params_i32(dst, GGML_LIVE_COUNT_PARAM) : nullptr;
 
     GGML_ASSERT(k > 0);
     GGML_ASSERT(k <= ncols);
 
-    if (k <= SYCL_TOP_K_SCAN_MERGE_MAX_K) {
+    if (n_live != nullptr) {
+        ggml_sycl_top_k_radix(ctx, src0_dd, dst_dd, ncols, nrows, k, n_live, main_stream);
+    } else if (k <= SYCL_TOP_K_SCAN_MERGE_MAX_K) {
         top_k_f32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
     } else {
-        ggml_sycl_top_k_radix(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
+        ggml_sycl_top_k_radix(ctx, src0_dd, dst_dd, ncols, nrows, k, nullptr, main_stream);
     }
 }
 
@@ -9519,6 +9524,20 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                    op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {
+                const ggml_tensor * lc = op->src[GGML_LIVE_COUNT_SRC];
+                if (lc != nullptr) {
+                    const int32_t live_idx = ggml_get_op_params_i32(op, GGML_LIVE_COUNT_PARAM);
+                    const bool live_count_ok = lc->type == GGML_TYPE_I32 && ggml_is_contiguous(lc) &&
+                        live_idx >= 0 && live_idx < ggml_nelements(lc) &&
+                        op->src[1]->type == GGML_TYPE_I32 &&
+                        op->src[1]->ne[1] == 1 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                        (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_I32) &&
+                        (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
+                         op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_I32);
+                    if (!live_count_ok) {
+                        return false;
+                    }
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_I32:
                     case GGML_TYPE_F16:
@@ -9584,7 +9603,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 op->src[2]->type == GGML_TYPE_F32 &&
                 (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
-        case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_LIGHTNING_INDEXER: {
+            const ggml_tensor * lc = op->src[GGML_LIVE_COUNT_SRC];
+            const int32_t live_idx = ggml_get_op_params_i32(op, GGML_LIVE_COUNT_PARAM);
+            const bool live_count_ok = !lc || (lc->type == GGML_TYPE_I32 && ggml_is_contiguous(lc) &&
+                live_idx >= 0 && live_idx < ggml_nelements(lc));
             return op->src[0]->type == GGML_TYPE_F32 &&
                 (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32 ||
                  op->src[1]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_Q8_0 ||
@@ -9594,7 +9617,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 op->src[2]->type == GGML_TYPE_F32 &&
                 op->src[3]->type == GGML_TYPE_F16 &&
                 op->type == GGML_TYPE_F32 &&
-                op->src[0]->ne[0] == WARP_SIZE * 8;
+                op->src[0]->ne[0] == WARP_SIZE * 8 && live_count_ok;
+        }
         case GGML_OP_QSA_SELECT: {
             if (!ggml_sycl_qsa_select_enabled() || op->src[2] == nullptr) {
                 return false;
@@ -9841,12 +9865,16 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return true;
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
+            const ggml_tensor * lc = op->src[GGML_LIVE_COUNT_SRC];
             const int k = op->ne[0];
+            const int32_t live_idx = ggml_get_op_params_i32(op, GGML_LIVE_COUNT_PARAM);
+            const bool live_count_ok = !lc || (lc->type == GGML_TYPE_I32 && ggml_is_contiguous(lc) &&
+                live_idx >= 0 && live_idx < ggml_nelements(lc));
             return src0 &&
                 op->type == GGML_TYPE_I32 &&
                 src0->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(src0) &&
-                k > 0 && k <= src0->ne[0];
+                k > 0 && k <= src0->ne[0] && live_count_ok;
         }
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:

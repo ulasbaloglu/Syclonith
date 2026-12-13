@@ -1013,7 +1013,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, false, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_end, cell_pos, tok_pos, tok_rank, layout_meta, store_only);
+                              ubatch, new_pool_pos, pool_end, cell_pos, tok_pos, tok_rank, layout_meta,
+                              layout_on_device, store_only);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1036,7 +1037,15 @@ public:
 
         res &= fixed == mctx->kpool_fixed(params.ubatch);
         if (fixed) {
-            // every size is the cache's, the live counts are read on the device (layout_meta)
+            // Fixed capacity is independent of the pool-table producer. If the layout ceases to be eligible for
+            // device generation (for example after an image), rebuild at the same cache-capacity dimensions.
+            res &= layout_on_device == mctx->kpool_layout_on_device(params.ubatch);
+            res &= layout_meta != nullptr;
+            res &= pool_cells->ne[0] == mctx->get_n_kpool_fixed();
+            res &= pool_idxs->ne[1]  == mctx->get_n_kpool_fixed();
+            res &= pool_end->ne[0]   == mctx->get_n_kpool_fixed();
+            res &= cell_pos->ne[0]   == mctx->get_n_kv_fixed();
+            res &= cell_pos_on_device == mctx->kpool_cell_pos_on_device(params.ubatch);
             res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
             res &= tok_pos->ne[0]   == params.ubatch.n_tokens;
             res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
@@ -1048,6 +1057,7 @@ public:
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
         res &= pos_mode          == mctx->kpool_pos_mode(params.ubatch);
+        res &= cell_pos_on_device == (pos_mode && mctx->kpool_cell_pos_on_device(params.ubatch));
         res &= (layout_meta != nullptr) == (pos_mode && mctx->kpool_layout_on_device(params.ubatch));
         res &= pos_mode ? tok_pos->ne[0] == params.ubatch.n_tokens && cell_pos->ne[0] == idx->get_n_kv()
                         : pool_mask->ne[1] == params.ubatch.n_tokens;
@@ -1073,11 +1083,13 @@ public:
 
     // masks from positions (one sequence, position order): pool_mask is then null, see kpool_pos_mode
     bool          pos_mode = false;
+    bool          layout_on_device = false;
+    bool          cell_pos_on_device = false;
     ggml_tensor * pool_end = nullptr; // I32 [n_pool]   position of each block's last member, -1 for padding
     ggml_tensor * cell_pos = nullptr; // I32 [n_kv]     position of each cell of the sequence, -1 otherwise
     ggml_tensor * tok_pos  = nullptr; // I32 [n_tokens] position of each token
     ggml_tensor * tok_rank = nullptr; // I32 [n_tokens] what pool_end is compared with (rank or position)
-    // pool_cells, pool_idxs and pool_end built on the device from cell_pos (kpool_layout_on_device): then not inputs
+    // Pool-table generation can use device ops or host inputs, independent of fixed graph capacity.
     ggml_tensor * layout_meta = nullptr; // I32 [4]
 
     const llama_memory_hybrid_idx_context * mctx;
@@ -1104,6 +1116,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
     inp->fixed      = fixed;
     inp->store_only = store_only;
+    inp->pos_mode   = !store_only && mctx_hyb->kpool_pos_mode(ubatch);
+    // Fixed capacity is independent of the pool-table producer: use the device builder whenever its stricter
+    // contiguous-layout conditions hold, and the host builder otherwise.
+    inp->layout_on_device = inp->pos_mode && mctx_hyb->kpool_layout_on_device(ubatch);
+    inp->cell_pos_on_device = inp->pos_mode && mctx_hyb->kpool_cell_pos_on_device(ubatch);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (store_only) {
@@ -1120,16 +1137,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     // the masks from positions when possible: the dense KQ mask ([n_kv, n_tokens], 4 GiB at 256k with
     // 8192-token ubatches, filled on the host) and the pool mask are then neither built nor uploaded
-    inp->pos_mode = mctx_hyb->kpool_pos_mode(ubatch);
-    const bool layout_on_device = inp->pos_mode && mctx_hyb->kpool_layout_on_device(ubatch);
     if (inp->pos_mode) {
-        // the cells' positions: read from their copy on the device when one sequence fills the cache (as the layout on
-        // the device requires), uploaded otherwise
-        ggml_tensor * cell_pos_dev = layout_on_device ? mctx_hyb->get_cell_pos_dev() : nullptr;
+        // Cell positions and pool-layout generation are separate capabilities. The device copy remains valid for
+        // non-contiguous/M-RoPE positions when it contains only this sequence; the host fallback has a fixed capacity.
+        ggml_tensor * cell_pos_dev = inp->cell_pos_on_device ? mctx_hyb->get_cell_pos_dev() : nullptr;
         if (cell_pos_dev) {
             inp->cell_pos = ggml_view_1d(ctx0, cell_pos_dev, fixed ? cell_pos_dev->ne[0] : mctx_idx->get_n_kv(), 0);
         } else {
-            inp->cell_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mctx_idx->get_n_kv());
+            const uint32_t n_cell_pos = fixed ? mctx_hyb->get_n_kv_fixed() : mctx_idx->get_n_kv();
+            inp->cell_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cell_pos);
             ggml_set_input(inp->cell_pos);
         }
         inp->tok_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -1140,9 +1156,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
         ggml_set_input(inp->pool_mask);
     }
-    // the pool tables: from the cells' positions on the device when the layout allows it (they are rebuilt and
-    // uploaded every graph otherwise: ~1.5 MiB and ~0.5 ms of host time per graph at 250k)
-    if (layout_on_device) {
+    // Pool-table generation is selected independently of capacity: the device builder is used for its aligned layout;
+    // otherwise the host builds the same cache-capacity tables for fixed graphs.
+    if (inp->layout_on_device) {
         inp->layout_meta = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4);
         ggml_set_input(inp->layout_meta);
         inp->pool_idxs  = ggml_qsa_pool_layout(ctx0, inp->cell_pos, inp->layout_meta, (int32_t) kpool, n_pool, GGML_QSA_SELECT_POOL_MEMBERS);
@@ -1159,6 +1175,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         if (inp->pos_mode) {
             inp->pool_end = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
             ggml_set_input(inp->pool_end);
+        }
+        if (fixed) {
+            // Host-built fixed tables still need a live-pool count for the indexer and top-k kernels.
+            inp->layout_meta = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4);
+            ggml_set_input(inp->layout_meta);
         }
     }
 
@@ -1272,6 +1293,13 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
             return {};
         }
         pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        if (inp_kpool->fixed) {
+            // Keep the gather tensor cache-sized for graph reuse, but on backends that support live-count GET_ROWS
+            // only fetch the populated prefix. The following Lightning Indexer already honours this same count and
+            // never reads the inactive rows.
+            GGML_ASSERT(inp_kpool->layout_meta != nullptr);
+            ggml_set_live_count(pooled, inp_kpool->layout_meta, 1);
+        }
     } else if (store_only) {
         return {};   // shared cells re-pool every pool: nothing stored
     } else {
