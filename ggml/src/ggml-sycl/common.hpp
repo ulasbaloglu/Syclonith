@@ -497,9 +497,12 @@ struct ggml_sycl_graph {
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
-    // result of check_graph_compatibility() and the uid it was made for
-    bool     compatible     = false;
-    uint64_t compatible_uid = 0;
+    // Result of check_graph_compatibility() and the uid it was made for.
+    // Keep the logging state per cached graph: different graph keys can have
+    // different compatibility results and are visited in an interleaved order.
+    bool     compatible          = false;
+    bool     compatibility_known = false;
+    uint64_t compatible_uid      = 0;
 };
 
 static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");

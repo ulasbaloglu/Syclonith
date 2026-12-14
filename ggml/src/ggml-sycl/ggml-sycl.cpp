@@ -9160,16 +9160,25 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             // The nodes of a cgraph do not change while its uid does not, so the compatibility scan
             // runs again only when the uid changes. A uid of 0 means it is not set.
             if (cgraph->uid == 0 || cgraph->uid != graph->compatible_uid) {
+                const bool was_known      = graph->compatibility_known;
+                const bool was_compatible = graph->compatible;
+
                 graph->compatible_uid = cgraph->uid;
                 graph->compatible     = check_graph_compatibility(sycl_ctx, cgraph);
+                graph->compatibility_known = true;
 
-                if (sycl_ctx->graph_compatible != graph->compatible) {
-                    if (graph->compatible) {
-                        GGML_LOG_INFO("%s: enabling SYCL graphs\n", __func__);
-                    } else {
-                        GGML_LOG_INFO("%s: disabling SYCL graphs\n", __func__);
-                    }
-                    sycl_ctx->graph_compatible = graph->compatible;
+                // Compatibility belongs to this cached graph, not to the backend
+                // context as a whole. The context can visit compatible and
+                // incompatible graph keys alternately (for example, prefill and
+                // decode shapes), which made the old shared-state INFO messages
+                // look like one graph was repeatedly enabled and disabled.
+                // Emit per-entry diagnostics at DEBUG only when this entry is
+                // first classified or its own compatibility changes.
+                if (!was_known || was_compatible != graph->compatible) {
+                    GGML_LOG_DEBUG(
+                        "%s: cached SYCL graph %p (uid=%llu) is %s\n",
+                        __func__, (void *) graph, (unsigned long long) cgraph->uid,
+                        graph->compatible ? "compatible" : "incompatible");
                 }
             }
 
