@@ -71,6 +71,10 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
 bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float * y,
                                     int M, int K, dpct::queue_ptr stream);
 
+// True only when the current device lists the BF16 DPAS 8x8x16, subgroup-8
+// combination used by the direct-layout ESIMD MoE low-row kernel.
+bool ggml_sycl_bf16_dpas_8x8x16_supported(dpct::queue_ptr stream);
+
 // dst[n*ldd + m] = sum_k dequant(src0)[m*K + k] * src1[n*K + k], src1 is F32, F16 or BF16.
 // The XMX combination is picked per call from the src1 type and its precision request src1_prec
 // (op_params[3], [TAG_GGML_PREC]); the accumulator is f32, which meets any request.

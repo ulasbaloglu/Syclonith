@@ -4,6 +4,9 @@
 #include "fused-gemm.hpp"
 #include "presets.hpp"
 
+#include <climits>
+#include <type_traits>
+
 #if defined(__INTEL_LLVM_COMPILER)
     #if __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
         #include <sycl/ext/oneapi/bfloat16.hpp>
@@ -2269,6 +2272,171 @@ static void dequantize_mul_mat_vec_glu_reorder_esimd(const void * vx, const void
     });
 }
 
+// Direct-layout ESIMD helpers for one-token MoE gate/up. These consume the original
+// GGUF block_q4_K/block_q5_K layout, so this path neither calls opt_for_reorder_id()
+// nor requires the whole expert tensor to be rewritten into the SoA DMMV layout.
+template <ggml_type T>
+ESIMD_INLINE void esimd_moe_qk_mac_block(
+        const void * block, sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+        sycl::ext::intel::esimd::simd<float, 32> & acc);
+
+template <>
+ESIMD_INLINE void esimd_moe_qk_mac_block<GGML_TYPE_Q4_K>(
+        const void * block_ptr, sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+        sycl::ext::intel::esimd::simd<float, 32> & acc) {
+    using namespace sycl::ext::intel::esimd;
+    const auto * block = static_cast<const block_q4_K *>(block_ptr);
+
+    simd<uint8_t, 128> qs = block_load<uint8_t, 128>(block->qs, element_aligned_tag{});
+    // Read exactly 12 scale bytes; a 16-byte load would cross the block boundary.
+    simd<uint8_t, 8> scales_lo = block_load<uint8_t, 8>(block->scales, element_aligned_tag{});
+    simd<uint8_t, 4> scales_hi = block_load<uint8_t, 4>(block->scales + 8, element_aligned_tag{});
+    simd<uint8_t, 12> scales;
+    scales.select<8, 1>(0) = scales_lo;
+    scales.select<4, 1>(8) = scales_hi;
+
+    simd<float, 8> scale_f;
+    simd<float, 8> min_f;
+    // Access the scalar half members directly. Indexing the SYCL half2 union
+    // member invokes sycl::vec<half, 2>::operator[], which is not ESIMD-safe.
+    const float dall = (float) block->data.d;
+    const float dmin = (float) block->data.dmin;
+    ggml_sycl_esimd::unpack_scale_min_k4(scales, dall, dmin, scale_f, min_f);
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int byte_base = 32 * (s / 2);
+        const int shift = 4 * (s % 2);
+        simd<uint8_t, 32> q =
+            (qs.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(0x0F);
+        const float scale = scale_f[s];
+        const float min_value = min_f[s];
+        simd<float, 32> deq = convert<float>(q) * scale + min_value;
+        acc += y_vec.select<32, 1>(s * 32) * deq;
+    }
+}
+
+template <>
+ESIMD_INLINE void esimd_moe_qk_mac_block<GGML_TYPE_Q5_K>(
+        const void * block_ptr, sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+        sycl::ext::intel::esimd::simd<float, 32> & acc) {
+    using namespace sycl::ext::intel::esimd;
+    const auto * block = static_cast<const block_q5_K *>(block_ptr);
+
+    simd<uint8_t, 128> qs = block_load<uint8_t, 128>(block->qs, element_aligned_tag{});
+    simd<uint8_t, 32> qh = block_load<uint8_t, 32>(block->qh, element_aligned_tag{});
+    simd<uint8_t, 8> scales_lo = block_load<uint8_t, 8>(block->scales, element_aligned_tag{});
+    simd<uint8_t, 4> scales_hi = block_load<uint8_t, 4>(block->scales + 8, element_aligned_tag{});
+    simd<uint8_t, 12> scales;
+    scales.select<8, 1>(0) = scales_lo;
+    scales.select<4, 1>(8) = scales_hi;
+
+    simd<float, 8> scale_f;
+    simd<float, 8> min_f;
+    // Access the scalar half members directly. Indexing the SYCL half2 union
+    // member invokes sycl::vec<half, 2>::operator[], which is not ESIMD-safe.
+    const float dall = (float) block->data.d;
+    const float dmin = (float) block->data.dmin;
+    ggml_sycl_esimd::unpack_scale_min_k4(scales, dall, dmin, scale_f, min_f);
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int byte_base = 32 * (s / 2);
+        const int nibble_shift = 4 * (s % 2);
+        const int high_bit_shift = s;
+        simd<uint8_t, 32> low =
+            (qs.select<32, 1>(byte_base) >> nibble_shift) & simd<uint8_t, 32>(0x0F);
+        // Q5_K reuses the same 32-byte qh vector for all four 64-value groups;
+        // only the bit position changes. Offsetting qh by byte_base reads OOB.
+        simd<uint8_t, 32> high =
+            (qh.select<32, 1>(0) >> high_bit_shift) & simd<uint8_t, 32>(1);
+        simd<uint8_t, 32> q = low + (high << 4);
+        const float scale = scale_f[s];
+        const float min_value = min_f[s];
+        simd<float, 32> deq = convert<float>(q) * scale + min_value;
+        acc += y_vec.select<32, 1>(s * 32) * deq;
+    }
+}
+
+template <ggml_type T>
+static void dequantize_mul_mat_id_vec_glu_esimd(
+        const void * vup, const size_t up_expert_stride,
+        const void * vgate, const size_t gate_expert_stride,
+        const int32_t * ids, const size_t ids_stride_bytes,
+        const float * y, const size_t y_slot_stride_bytes,
+        float * dst, const size_t dst_slot_stride_bytes,
+        const int ncols, const int nrows, const int n_experts, const int n_experts_used,
+        dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int WG = GGML_SYCL_MOE_GLU_ESIMD_WG_SIZE;
+    const int nblocks = ncols / QK_K;
+    const size_t workgroups = (size_t) nrows * (size_t) n_experts_used;
+
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(WG * 2), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(workgroups * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                const int group = (int) it.get_group(0);
+                const int slot = group / nrows;
+                const int row = group - slot * nrows;
+                const int tid = (int) it.get_local_id(0);
+
+                const int32_t expert = *reinterpret_cast<const int32_t *>(
+                    reinterpret_cast<const char *>(ids) + (size_t) slot * ids_stride_bytes);
+                if (expert < 0 || expert >= n_experts) {
+                    if (tid == 0) {
+                        float * dst_slot = reinterpret_cast<float *>(
+                            reinterpret_cast<char *>(dst) + (size_t) slot * dst_slot_stride_bytes);
+                        dst_slot[row] = 0.0f;
+                    }
+                    return;
+                }
+
+                const uint8_t * gate_expert = reinterpret_cast<const uint8_t *>(vgate) +
+                    (size_t) expert * gate_expert_stride;
+                const uint8_t * up_expert = reinterpret_cast<const uint8_t *>(vup) +
+                    (size_t) expert * up_expert_stride;
+                const int64_t block_row = (int64_t) row * nblocks;
+                const float * y_slot = reinterpret_cast<const float *>(
+                    reinterpret_cast<const char *>(y) + (size_t) slot * y_slot_stride_bytes);
+                float * dst_slot = reinterpret_cast<float *>(
+                    reinterpret_cast<char *>(dst) + (size_t) slot * dst_slot_stride_bytes);
+
+                const auto * gate_blocks = reinterpret_cast<const uint8_t *>(gate_expert);
+                const auto * up_blocks = reinterpret_cast<const uint8_t *>(up_expert);
+                constexpr size_t block_bytes = T == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+
+                simd<float, 32> acc_gate = 0.0f;
+                simd<float, 32> acc_up = 0.0f;
+                for (int ib = tid; ib < nblocks; ib += WG) {
+                    simd<float, 256> y_vec = block_load<float, 256>(y_slot + (size_t) ib * QK_K);
+                    esimd_moe_qk_mac_block<T>(gate_blocks + ((size_t) block_row + ib) * block_bytes, y_vec, acc_gate);
+                    esimd_moe_qk_mac_block<T>(up_blocks + ((size_t) block_row + ib) * block_bytes, y_vec, acc_up);
+                }
+
+                lmem[tid * 2 + 0] = reduce<float>(acc_gate, std::plus<>{});
+                lmem[tid * 2 + 1] = reduce<float>(acc_up, std::plus<>{});
+                sycl::group_barrier(it.get_group());
+
+                if (tid == 0) {
+                    float gate = 0.0f;
+                    float up = 0.0f;
+                    for (int p = 0; p < WG; ++p) {
+                        gate += lmem[p * 2 + 0];
+                        up += lmem[p * 2 + 1];
+                    }
+                    // This path is deliberately restricted to SWIGLU. Broadcast the scalar
+                    // to 16 lanes for the ESIMD exp2 pipe (scalar/width-1 is unsupported).
+                    constexpr float NEG_LOG2E = -1.44269504088896341f;
+                    const simd<float, 16> exp_arg = gate * NEG_LOG2E;
+                    simd<float, 16> exp_value = exp2(exp_arg);
+                    dst_slot[row] = gate / (1.0f + exp_value[0]) * up;
+                }
+            });
+    });
+}
+
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
                                                         const void * vx, const void * vgate, const float * y,
                                                         float * dst, int ncols, int nrows, dpct::queue_ptr stream) {
@@ -2295,6 +2463,269 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
             return false;
     }
 }
+
+bool ggml_sycl_dequantize_mul_mat_id_glu_esimd(
+        enum ggml_type src0_type, enum ggml_glu_op glu_op,
+        const void * vup, size_t up_expert_stride,
+        const void * vgate, size_t gate_expert_stride,
+        const int32_t * ids, size_t ids_stride_bytes,
+        const float * y, size_t y_slot_stride_bytes,
+        float * dst, size_t dst_slot_stride_bytes,
+        int ncols, int nrows, int n_experts, int n_experts_used,
+        dpct::queue_ptr stream) {
+    if (glu_op != GGML_GLU_OP_SWIGLU || vup == nullptr || vgate == nullptr || ids == nullptr ||
+        y == nullptr || dst == nullptr || stream == nullptr || ncols <= 0 || nrows <= 0 ||
+        n_experts <= 0 || n_experts_used <= 0 || ncols % QK_K != 0 ||
+        ids_stride_bytes < sizeof(int32_t) || dst_slot_stride_bytes < (size_t) nrows * sizeof(float) ||
+        (size_t) nrows > (size_t) INT_MAX / (size_t) n_experts_used / GGML_SYCL_MOE_GLU_ESIMD_WG_SIZE) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q4_K:
+            dequantize_mul_mat_id_vec_glu_esimd<GGML_TYPE_Q4_K>(
+                vup, up_expert_stride, vgate, gate_expert_stride, ids, ids_stride_bytes,
+                y, y_slot_stride_bytes, dst, dst_slot_stride_bytes,
+                ncols, nrows, n_experts, n_experts_used, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            dequantize_mul_mat_id_vec_glu_esimd<GGML_TYPE_Q5_K>(
+                vup, up_expert_stride, vgate, gate_expert_stride, ids, ids_stride_bytes,
+                y, y_slot_stride_bytes, dst, dst_slot_stride_bytes,
+                ncols, nrows, n_experts, n_experts_used, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+#ifdef GGML_SYCL_DMMV_HAS_BF16
+// Direct-layout BF16 DPAS path for one-token MoE gate/up.  Unlike B-Line's
+// BMG-specific 16-column W4 tile, ARL-H exposes the BF16 8x8x16 combination;
+// therefore each work-item computes an 8-output-channel tile with DPAS<8,1>.
+// Q4_K/Q5_K are affine per 32-value group.  DPAS accumulates A*q, then the
+// exact FP32 scale and min correction are applied outside the matrix operation:
+//   sum(A * dequant(q)) = scale * sum(A*q) + min * sum(A).
+// This retains GGUF block layout and avoids pre-reordering or global scratch.
+template <ggml_type T>
+using esimd_moe_qk_block_t = std::conditional_t<T == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
+
+template <ggml_type T>
+ESIMD_INLINE void esimd_moe_qk_dpas_scale_min(
+        const uint8_t * expert_weights, int nblocks, int block_index, int row_base,
+        int nrows, int group,
+        sycl::ext::intel::esimd::simd<float, 8> & scale_out,
+        sycl::ext::intel::esimd::simd<float, 8> & min_out) {
+    using namespace sycl::ext::intel::esimd;
+    using block_t = esimd_moe_qk_block_t<T>;
+    for (int n = 0; n < 8; ++n) {
+        const int row = row_base + n;
+        if (row >= nrows) {
+            scale_out.select<1, 1>(n) = 0.0f;
+            min_out.select<1, 1>(n) = 0.0f;
+            continue;
+        }
+        const auto * block = reinterpret_cast<const block_t *>(
+            expert_weights + ((size_t) row * nblocks + block_index) * sizeof(block_t));
+        simd<uint8_t, 8> scales_lo = block_load<uint8_t, 8>(block->scales, element_aligned_tag{});
+        simd<uint8_t, 4> scales_hi = block_load<uint8_t, 4>(block->scales + 8, element_aligned_tag{});
+        simd<uint8_t, 12> scales;
+        scales.select<8, 1>(0) = scales_lo;
+        scales.select<4, 1>(8) = scales_hi;
+        simd<float, 8> scale_f;
+        simd<float, 8> min_f;
+        const float dall = (float) block->data.d;
+        const float dmin = (float) block->data.dmin;
+        ggml_sycl_esimd::unpack_scale_min_k4(scales, dall, dmin, scale_f, min_f);
+        const float scale = scale_f[group];
+        const float min_value = min_f[group];
+        scale_out.select<1, 1>(n) = scale;
+        min_out.select<1, 1>(n) = min_value;
+    }
+}
+
+template <ggml_type T>
+ESIMD_INLINE void esimd_moe_qk_dpas_b(
+        const uint8_t * expert_weights, int nblocks, int block_index, int row_base,
+        int nrows, int group, int half,
+        sycl::ext::intel::esimd::simd<sycl::ext::oneapi::bfloat16, 128> & b_out) {
+    using namespace sycl::ext::intel::esimd;
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    using block_t = esimd_moe_qk_block_t<T>;
+    // 16 consecutive K values from one 32-value affine group.  The Q4_K/Q5_K
+    // low-nibble stream is 32 bytes per pair of groups; half selects bytes 0..15
+    // or 16..31.  Q5_K's high bits are in the same 32-byte qh vector for all groups.
+    const int byte_base = 32 * (group / 2) + half * 16;
+    const int nibble_shift = 4 * (group & 1);
+    for (int n = 0; n < 8; ++n) {
+        const int row = row_base + n;
+        simd<sycl::ext::oneapi::bfloat16, 8> q_even_bf16(0.0f);
+        simd<sycl::ext::oneapi::bfloat16, 8> q_odd_bf16(0.0f);
+        if (row < nrows) {
+            const auto * block = reinterpret_cast<const block_t *>(
+                expert_weights + ((size_t) row * nblocks + block_index) * sizeof(block_t));
+            simd<uint8_t, 16> packed = block_load<uint8_t, 16>(block->qs + byte_base, element_aligned_tag{});
+            simd<uint8_t, 16> q = (packed >> nibble_shift) & simd<uint8_t, 16>(0x0F);
+            if constexpr (T == GGML_TYPE_Q5_K) {
+                simd<uint8_t, 16> qh = block_load<uint8_t, 16>(block->qh + half * 16, element_aligned_tag{});
+                q += ((qh >> group) & simd<uint8_t, 16>(1)) << 4;
+            }
+            simd<uint8_t, 8> q_even = q.select<8, 2>(0);
+            simd<uint8_t, 8> q_odd  = q.select<8, 2>(1);
+            q_even_bf16 = simd<bf16, 8>(convert<float>(q_even));
+            q_odd_bf16  = simd<bf16, 8>(convert<float>(q_odd));
+        }
+        // B is KxN in VNNI order: each pair of adjacent K values for one output
+        // channel occupies adjacent BF16 elements; pair rows are 16 elements apart.
+        b_out.select<8, 16>(2 * n)     = q_even_bf16;
+        b_out.select<8, 16>(2 * n + 1) = q_odd_bf16;
+    }
+}
+
+template <ggml_type T>
+static void dequantize_mul_mat_id_vec_glu_dpas_esimd(
+        const void * vup, size_t up_expert_stride,
+        const void * vgate, size_t gate_expert_stride,
+        const int32_t * ids, size_t ids_stride_bytes,
+        const float * y, size_t y_slot_stride_bytes,
+        float * dst, size_t dst_slot_stride_bytes,
+        int ncols, int nrows, int n_experts, int n_experts_used,
+        dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    constexpr int WG = GGML_SYCL_MOE_GLU_ESIMD_WG_SIZE;
+    constexpr int OUT_TILE = 8;  // ARL-H BF16 DPAS execution size N=8.
+    const int nblocks = ncols / QK_K;
+    const int tiles = nrows / OUT_TILE + (nrows % OUT_TILE != 0);
+    const size_t workgroups = (size_t) tiles * (size_t) n_experts_used;
+
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> partials(sycl::range<1>(WG * 2 * OUT_TILE), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(workgroups * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                const int wg = (int) it.get_group(0);
+                const int slot = wg / tiles;
+                const int tile = wg - slot * tiles;
+                const int row_base = tile * OUT_TILE;
+                const int tid = (int) it.get_local_id(0);
+                const int32_t expert = *reinterpret_cast<const int32_t *>(
+                    reinterpret_cast<const char *>(ids) + (size_t) slot * ids_stride_bytes);
+                float * dst_slot = reinterpret_cast<float *>(
+                    reinterpret_cast<char *>(dst) + (size_t) slot * dst_slot_stride_bytes);
+                if (expert < 0 || expert >= n_experts) {
+                    if (tid == 0) {
+                        for (int n = 0; n < OUT_TILE && row_base + n < nrows; ++n) {
+                            dst_slot[row_base + n] = 0.0f;
+                        }
+                    }
+                    return;
+                }
+
+                const uint8_t * gate_expert = reinterpret_cast<const uint8_t *>(vgate) + (size_t) expert * gate_expert_stride;
+                const uint8_t * up_expert   = reinterpret_cast<const uint8_t *>(vup)   + (size_t) expert * up_expert_stride;
+                const float * y_slot = reinterpret_cast<const float *>(
+                    reinterpret_cast<const char *>(y) + (size_t) slot * y_slot_stride_bytes);
+                simd<float, 8> acc_gate(0.0f);
+                simd<float, 8> acc_up(0.0f);
+
+                // Split K by whole 256-value GGUF superblocks across the four local
+                // work-items. Every live output row is owned by exactly one tile.
+                for (int ib = tid; ib < nblocks; ib += WG) {
+                    for (int group = 0; group < 8; ++group) {
+                        simd<float, 32> act32 = block_load<float, 32>(
+                            y_slot + (size_t) ib * QK_K + group * 32);
+                        simd<float, 8> gate_scale, gate_min, up_scale, up_min;
+                        esimd_moe_qk_dpas_scale_min<T>(gate_expert, nblocks, ib, row_base, nrows,
+                                                      group, gate_scale, gate_min);
+                        esimd_moe_qk_dpas_scale_min<T>(up_expert, nblocks, ib, row_base, nrows,
+                                                      group, up_scale, up_min);
+                        simd<float, 8> gate_qsum(0.0f);
+                        simd<float, 8> up_qsum(0.0f);
+                        float sum_a_bf16 = 0.0f;
+                        for (int half = 0; half < 2; ++half) {
+                            simd<bf16, 128> gate_b, up_b;
+                            esimd_moe_qk_dpas_b<T>(gate_expert, nblocks, ib, row_base, nrows, group, half, gate_b);
+                            esimd_moe_qk_dpas_b<T>(up_expert, nblocks, ib, row_base, nrows, group, half, up_b);
+                            simd<float, 16> act_f = act32.select<16, 1>(half * 16);
+                            simd<bf16, 16> act_bf16(act_f);
+                            // Use the same BF16-rounded activations for both the DPAS
+                            // product and the affine minimum correction.
+                            simd<float, 16> act_rounded = convert<float>(act_bf16);
+                            sum_a_bf16 += reduce<float>(act_rounded, std::plus<>{});
+                            gate_qsum = sycl::ext::intel::esimd::xmx::dpas<8, 1, float, float, bf16, bf16>(gate_qsum, gate_b, act_bf16);
+                            up_qsum   = sycl::ext::intel::esimd::xmx::dpas<8, 1, float, float, bf16, bf16>(up_qsum, up_b, act_bf16);
+                        }
+                        // Exact affine Q4_K/Q5_K epilogue for BF16-rounded A; scales,
+                        // minima and accumulators remain F32.
+                        acc_gate += gate_qsum * gate_scale + gate_min * sum_a_bf16;
+                        acc_up   += up_qsum   * up_scale   + up_min   * sum_a_bf16;
+                    }
+                }
+
+                for (int n = 0; n < OUT_TILE; ++n) {
+                    partials[tid * 2 * OUT_TILE + n] = acc_gate[n];
+                    partials[tid * 2 * OUT_TILE + OUT_TILE + n] = acc_up[n];
+                }
+                sycl::group_barrier(it.get_group());
+
+                if (tid == 0) {
+                    simd<float, 8> gate(0.0f), up(0.0f);
+                    for (int n = 0; n < OUT_TILE; ++n) {
+                        float gate_value = 0.0f;
+                        float up_value = 0.0f;
+                        for (int p = 0; p < WG; ++p) {
+                            gate_value += partials[p * 2 * OUT_TILE + n];
+                            up_value += partials[p * 2 * OUT_TILE + OUT_TILE + n];
+                        }
+                        gate.select<1, 1>(n) = gate_value;
+                        up.select<1, 1>(n) = up_value;
+                    }
+                    constexpr float NEG_LOG2E = -1.44269504088896341f;
+                    simd<float, 8> exp_value = exp2(gate * NEG_LOG2E);
+                    simd<float, 8> output = gate / (1.0f + exp_value) * up;
+                    for (int n = 0; n < OUT_TILE && row_base + n < nrows; ++n) {
+                        dst_slot[row_base + n] = output[n];
+                    }
+                }
+            });
+    });
+}
+
+bool ggml_sycl_dequantize_mul_mat_id_glu_dpas_esimd(
+        enum ggml_type src0_type, enum ggml_glu_op glu_op,
+        const void * vup, size_t up_expert_stride,
+        const void * vgate, size_t gate_expert_stride,
+        const int32_t * ids, size_t ids_stride_bytes,
+        const float * y, size_t y_slot_stride_bytes,
+        float * dst, size_t dst_slot_stride_bytes,
+        int ncols, int nrows, int n_experts, int n_experts_used,
+        dpct::queue_ptr stream) {
+    if (glu_op != GGML_GLU_OP_SWIGLU || vup == nullptr || vgate == nullptr || ids == nullptr ||
+        y == nullptr || dst == nullptr || stream == nullptr || ncols <= 0 || nrows <= 0 ||
+        n_experts <= 0 || n_experts_used <= 0 || ncols % QK_K != 0 ||
+        ids_stride_bytes < sizeof(int32_t) || dst_slot_stride_bytes < (size_t) nrows * sizeof(float) ||
+        ((size_t) (nrows / 8) + (nrows % 8 != 0)) >
+            (size_t) INT_MAX / (size_t) n_experts_used / GGML_SYCL_MOE_GLU_ESIMD_WG_SIZE) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q4_K:
+            dequantize_mul_mat_id_vec_glu_dpas_esimd<GGML_TYPE_Q4_K>(
+                vup, up_expert_stride, vgate, gate_expert_stride, ids, ids_stride_bytes,
+                y, y_slot_stride_bytes, dst, dst_slot_stride_bytes,
+                ncols, nrows, n_experts, n_experts_used, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            dequantize_mul_mat_id_vec_glu_dpas_esimd<GGML_TYPE_Q5_K>(
+                vup, up_expert_stride, vgate, gate_expert_stride, ids, ids_stride_bytes,
+                y, y_slot_stride_bytes, dst, dst_slot_stride_bytes,
+                ncols, nrows, n_experts, n_experts_used, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+#endif // GGML_SYCL_DMMV_HAS_BF16
 
 #endif // GGML_SYCL_DMMV_HAS_ESIMD
 

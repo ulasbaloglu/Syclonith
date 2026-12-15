@@ -254,6 +254,19 @@ static int fg_device_combos(const sycl::device & dev) {
     return available;
 }
 
+bool ggml_sycl_bf16_dpas_8x8x16_supported(dpct::queue_ptr stream) {
+#if defined(__INTEL_LLVM_COMPILER) && defined(GGML_SYCL_HAS_BF16)
+    // Combination bit 7 is BF16 x BF16 -> F32, TM=8, TN=8, TK=16, SG=8.
+    // The same runtime query gates the joint_matrix implementation; do not
+    // infer ESIMD DPAS support from the generic GGML_SYCL_SUPPORT_XMX build flag.
+    return stream != nullptr && fg_built<8>() &&
+           (fg_device_combos(stream->get_device()) & (1 << 7)) != 0;
+#else
+    (void) stream;
+    return false;
+#endif
+}
+
 // Rank of combination S for a src1 of type src1_type, lower is better. Order:
 //  1. throughput: a tile that does not spill, then the fastest type class of A and B
 //  2. B type equal to the src1 type, so the pack is a plain copy

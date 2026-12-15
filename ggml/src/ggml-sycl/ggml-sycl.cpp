@@ -6896,6 +6896,140 @@ static bool ggml_sycl_moe_swiglu_xmxg_enabled() {
     return enabled;
 }
 
+static bool ggml_sycl_moe_glu_esimd_lowrow_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_GLU_ESIMD_LOWROW");
+        const bool result = value != nullptr && std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_GLU_ESIMD_LOWROW: %d (prefer direct-layout BF16 DPAS 8x8x16; FMA fallback; default OFF)\n",
+                      result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+// One-token, separate gate/up MoE path. It deliberately consumes the original
+// GGUF blocks and refuses tensors already rewritten by the legacy SoA reorder.
+// This avoids changing model weights or allocating reorder scratch during capture.
+static bool ggml_sycl_mul_mat_id_swiglu_esimd_lowrow(
+        ggml_backend_sycl_context & ctx, ggml_tensor * mmid, ggml_tensor * mmid_up,
+        ggml_tensor * glu) {
+    if (!ggml_sycl_moe_glu_esimd_lowrow_enabled() || !g_ggml_sycl_enable_esimd ||
+        mmid == nullptr || mmid_up == nullptr || glu == nullptr ||
+        mmid->op != GGML_OP_MUL_MAT_ID || mmid_up->op != GGML_OP_MUL_MAT_ID ||
+        ggml_mul_mat_id_is_sum(mmid) || ggml_mul_mat_id_is_sum(mmid_up) ||
+        glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;
+    }
+
+    const ggml_tensor * gate_w = mmid->src[0];
+    const ggml_tensor * up_w = mmid_up->src[0];
+    const ggml_tensor * act = mmid->src[1];
+    const ggml_tensor * ids = mmid->src[2];
+    if (gate_w == nullptr || up_w == nullptr || act == nullptr || ids == nullptr ||
+        mmid_up->src[1] != act || mmid_up->src[2] != ids ||
+        (gate_w->type != GGML_TYPE_Q4_K && gate_w->type != GGML_TYPE_Q5_K) ||
+        up_w->type != gate_w->type || act->type != GGML_TYPE_F32 ||
+        mmid->type != GGML_TYPE_F32 || mmid_up->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        !ggml_is_contiguous(gate_w) || !ggml_is_contiguous(up_w) ||
+        !ggml_is_contiguous(act) || !ggml_is_contiguous(ids) ||
+        !ggml_is_contiguous(mmid) || !ggml_is_contiguous(mmid_up) || !ggml_is_contiguous(glu) ||
+        ggml_backend_buffer_is_sycl_split(gate_w->buffer) ||
+        ggml_backend_buffer_is_sycl_split(up_w->buffer)) {
+        return false;
+    }
+
+    const int64_t K = gate_w->ne[0];
+    const int64_t M = gate_w->ne[1];
+    const int64_t n_experts = gate_w->ne[2];
+    const int64_t n_ids = ids->ne[0];
+    const int64_t act_rows = act->ne[1];
+    if (K <= 0 || K > INT32_MAX || K % QK_K != 0 || M <= 0 || M > INT32_MAX ||
+        n_experts <= 0 || n_experts > INT32_MAX || n_ids <= 0 || n_ids > INT32_MAX ||
+        ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) ||
+        act->ne[0] != K || act->ne[2] != 1 || act->ne[3] != 1 ||
+        (act_rows != 1 && act_rows != n_ids) ||
+        gate_w->ne[3] != 1 || up_w->ne[3] != 1 || up_w->ne[0] != K ||
+        up_w->ne[1] != M || up_w->ne[2] != n_experts ||
+        mmid->ne[0] != M || mmid->ne[1] != n_ids || mmid->ne[2] != 1 || mmid->ne[3] != 1 ||
+        mmid_up->ne[0] != M || mmid_up->ne[1] != n_ids || mmid_up->ne[2] != 1 || mmid_up->ne[3] != 1 ||
+        glu->ne[0] != M || glu->ne[1] != n_ids || glu->ne[2] != 1 || glu->ne[3] != 1 ||
+        glu->nb[0] != sizeof(float) || glu->nb[1] < (size_t) M * sizeof(float)) {
+        return false;
+    }
+
+    // A previous backend path may already have transformed a weight tensor in place.
+    // The direct GGUF reader must never interpret that SoA representation as block data.
+    const auto * gate_extra = static_cast<const ggml_tensor_extra_gpu *>(gate_w->extra);
+    const auto * up_extra = static_cast<const ggml_tensor_extra_gpu *>(up_w->extra);
+    if (gate_extra == nullptr || up_extra == nullptr ||
+        gate_extra->optimized_feature.reorder || up_extra->optimized_feature.reorder) {
+        return false;
+    }
+
+    const size_t block_bytes = gate_w->type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+    const uint64_t nblocks_per_row = (uint64_t) (K / QK_K);
+    const uint64_t expected_expert_bytes = (uint64_t) M * nblocks_per_row * block_bytes;
+    if (expected_expert_bytes > SIZE_MAX || gate_w->nb[2] != (size_t) expected_expert_bytes ||
+        up_w->nb[2] != (size_t) expected_expert_bytes ||
+        (uint64_t) M * (uint64_t) n_ids > (uint64_t) INT_MAX / GGML_SYCL_MOE_GLU_ESIMD_WG_SIZE) {
+        return false;
+    }
+
+    // Output may not overwrite the activation while different row work-groups still read it.
+    const uintptr_t act_begin = (uintptr_t) act->data;
+    const uintptr_t out_begin = (uintptr_t) glu->data;
+    const size_t act_bytes = ggml_nbytes(act);
+    const size_t out_bytes = ggml_nbytes(glu);
+    if (act_begin < out_begin + out_bytes && out_begin < act_begin + act_bytes) {
+        return false;
+    }
+
+    const size_t y_slot_stride = act_rows == 1 ? 0 : act->nb[1];
+    const queue_ptr stream = ctx.stream();
+    if (stream == nullptr) return false;
+
+    bool dispatched = false;
+    const bool dpas_available = ggml_sycl_bf16_dpas_8x8x16_supported(stream);
+#ifdef GGML_SYCL_HAS_BF16
+    if (dpas_available) {
+        dispatched = ggml_sycl_dequantize_mul_mat_id_glu_dpas_esimd(
+            gate_w->type, GGML_GLU_OP_SWIGLU,
+            up_w->data, up_w->nb[2], gate_w->data, gate_w->nb[2],
+            (const int32_t *) ids->data, ids->nb[0],
+            (const float *) act->data, y_slot_stride,
+            (float *) glu->data, glu->nb[1],
+            (int) K, (int) M, (int) n_experts, (int) n_ids, stream);
+        if (dispatched && g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][ESIMD-LOWROW] direct GGUF %s gate/up + SwiGLU dispatched "
+                          "(tokens=1, experts_used=%lld, output_tile=8, K=%lld; BF16 DPAS 8x8x16)\n",
+                          gate_w->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K",
+                          (long long) n_ids, (long long) K);
+        }
+    }
+#else
+    (void) dpas_available;
+#endif
+    if (!dispatched) {
+        dispatched = ggml_sycl_dequantize_mul_mat_id_glu_esimd(
+            gate_w->type, GGML_GLU_OP_SWIGLU,
+            up_w->data, up_w->nb[2], gate_w->data, gate_w->nb[2],
+            (const int32_t *) ids->data, ids->nb[0],
+            (const float *) act->data, y_slot_stride,
+            (float *) glu->data, glu->nb[1],
+            (int) K, (int) M, (int) n_experts, (int) n_ids, stream);
+        if (dispatched && g_ggml_sycl_debug) {
+            GGML_LOG_INFO("[SYCL][MOE-GLU][ESIMD-LOWROW] direct GGUF %s gate/up + SwiGLU dispatched "
+                          "(tokens=1, experts_used=%lld, rows_per_expert=%lld, K=%lld; FMA fallback)\n",
+                          gate_w->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K",
+                          (long long) n_ids, (long long) M, (long long) K);
+        }
+    }
+    return dispatched;
+}
+#endif
+
 // Match the merged expert gate-up graph:
 //   MUL_MAT_ID -> VIEW(gate), VIEW(up) -> GLU(SWIGLU)
 // The fused kernel writes the GLU output directly, so the projection and both views must
@@ -7211,6 +7345,11 @@ static bool ggml_sycl_mul_mat_id_swiglu_fused(ggml_backend_sycl_context & ctx,
         }
         return false;
     };
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (mmid_up != nullptr && ggml_sycl_mul_mat_id_swiglu_esimd_lowrow(ctx, mmid, mmid_up, glu)) {
+        return true;
+    }
+#endif
     if (!ggml_sycl_moe_swiglu_xmxg_enabled()) return reject("fusion-disabled");
     if (mmid == nullptr || glu == nullptr) return reject("missing-MUL_MAT_ID-or-GLU-node");
     if (mmid->op != GGML_OP_MUL_MAT_ID || ggml_mul_mat_id_is_sum(mmid)) {
@@ -8410,7 +8549,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         //   merged:   MUL_MAT_ID([gate;up]) -> VIEW/VIEW -> SWIGLU
         // Both matchers are strict; unsupported scale/bias/LoRA or irregular graphs use
         // the original graph unchanged.
-        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_moe_swiglu_xmxg_enabled()) {
+        if (node->op == GGML_OP_MUL_MAT_ID &&
+            (ggml_sycl_moe_swiglu_xmxg_enabled() || ggml_sycl_moe_glu_esimd_lowrow_enabled())) {
             ggml_tensor * gate_mmid = nullptr;
             ggml_tensor * up_mmid = nullptr;
             ggml_tensor * fused_glu = nullptr;
