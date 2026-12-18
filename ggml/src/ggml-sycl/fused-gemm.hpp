@@ -39,9 +39,10 @@ constexpr bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_
 // grouped variant: the per-expert fused kernel is only worth it while each expert is narrow,
 // so wider average slices are left to the per-expert library GEMM loop
 constexpr bool ggml_sycl_grouped_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t K,
-                                                       int64_t total_rows, int64_t n_active) {
+                                                       int64_t total_rows, int64_t n_active,
+                                                       bool unbounded = false) {
     return ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) && total_rows > 0 &&
-           total_rows <= INT32_MAX && total_rows <= n_active * GGML_SYCL_FG_MAX_N;
+           total_rows <= INT32_MAX && (unbounded || total_rows <= n_active * GGML_SYCL_FG_MAX_N);
 }
 
 // Runtime type gate, kept out of the constexpr predicates above so those stay pure.
@@ -70,6 +71,10 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
 // or the shape is not one of the Qwen4 HC projections.
 bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float * y,
                                     int M, int K, dpct::queue_ptr stream);
+
+// True only when the current device lists the BF16 DPAS 8x8x16, subgroup-8
+// combination used by the direct-layout ESIMD MoE low-row kernel.
+bool ggml_sycl_bf16_dpas_8x8x16_supported(dpct::queue_ptr stream);
 
 // dst[n*ldd + m] = sum_k dequant(src0)[m*K + k] * src1[n*K + k], src1 is F32, F16 or BF16.
 // The XMX combination is picked per call from the src1 type and its precision request src1_prec

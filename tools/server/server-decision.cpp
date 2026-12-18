@@ -668,7 +668,7 @@ std::string server_decision_context::render(
     inp["images"] = images;
 
     jinja::context ctx(tmpl->source());
-    jinja::global_from_json(ctx, inp, false);
+    jinja::global_from_json(ctx, inp, 0);
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(tmpl->prog);
     return jinja::runtime::gather_string_parts(results)->as_string().str();
@@ -964,7 +964,7 @@ void server_decision_context::fill_task_joint(
     inp["mark_option"]   = CLEF_MARK_OPTION;
 
     jinja::context ctx(tmpl->source());
-    jinja::global_from_json(ctx, inp, false);
+    jinja::global_from_json(ctx, inp, 0);
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(tmpl->prog);
     const std::string prompt   = jinja::runtime::gather_string_parts(results)->as_string().str();

@@ -327,7 +327,7 @@ static void check_reasoning_variables(const common_chat_template & tmpl) {
             {"eos_token", ""},
             {"add_generation_prompt", false},
             {"enable_thinking", true}  // Already passed, so we'll exclude this from results
-        }, true);
+        }, jinja::MARK_INPUT);
 
         // Add candidate variables as undefined to probe which ones are accessed
         for (const auto & var_name : candidate_vars) {

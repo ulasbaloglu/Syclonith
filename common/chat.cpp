@@ -918,7 +918,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
         jinja::caps_apply_reasoning_effort(ctx, reasoning_effort);
     }
 
-    jinja::global_from_json(ctx, inp, inputs.mark_input);
+    jinja::global_from_json(ctx, inp, inputs.mark_input ? jinja::MARK_INPUT : 0);
 
     // bos/eos come from the model, not from the user
     ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
@@ -931,7 +931,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.is_input});
+        result.parts.push_back({std::move(part.val), (part.mark & jinja::MARK_INPUT) != 0});
     }
 
     // TODO: improve this later

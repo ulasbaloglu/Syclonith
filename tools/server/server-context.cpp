@@ -5101,6 +5101,24 @@ server_context_meta server_context::get_meta() const {
 
     const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->model_tgt));
 
+    // Resolve the policy from the actual loaded model and CLI option. Keep this as an
+    // owned value in server_context_meta rather than storing it in server_chat_params,
+    // which is referenced by route metadata and also reused during model sleep/resume.
+    bool force_tool_choice_required = false;
+    if (impl->params_base.force_nemochonk_tool_choice_required) {
+        char model_arch[128] = {};
+        const int32_t arch_len = llama_model_meta_val_str(
+            impl->model_tgt, "general.architecture", model_arch, sizeof(model_arch));
+        force_tool_choice_required = arch_len >= 0 && std::string(model_arch) == "nemochonk";
+
+        if (force_tool_choice_required) {
+            SRV_INF("[NEMO-TOOL-POLICY] enabled for loaded model architecture '%s'\n", model_arch);
+        } else {
+            SRV_WRN("--force-nemochonk-tool-choice-required is enabled, but the loaded model architecture is '%s'; policy not applied\n",
+                    arch_len >= 0 ? model_arch : "unknown");
+        }
+    }
+
     return server_context_meta {
         /* build_info              */ std::string(llama_build_info()),
         /* model_name              */ impl->model_name,
@@ -5137,6 +5155,8 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+
+        /* force_tool_choice_required */ force_tool_choice_required,
     };
 }
 
@@ -5864,7 +5884,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            meta->force_tool_choice_required);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -5927,7 +5948,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            meta->force_tool_choice_required);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -5963,7 +5985,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            meta->force_tool_choice_required);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -5985,7 +6008,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            meta->force_tool_choice_required);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -6010,7 +6034,8 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            meta->force_tool_choice_required);
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };
@@ -6568,7 +6593,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            meta->force_tool_choice_required);
     json prompt = body_parsed.at("prompt");
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 

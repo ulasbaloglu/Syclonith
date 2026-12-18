@@ -53,6 +53,9 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // Resolved from the CLI flag and loaded GGUF architecture; copied into route metadata.
+    bool force_tool_choice_required = false;
 };
 
 enum server_state {
