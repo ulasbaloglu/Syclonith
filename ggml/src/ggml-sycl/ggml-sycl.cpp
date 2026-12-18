@@ -164,6 +164,7 @@ int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
+int g_ggml_sycl_graph_record_threshold = 1;
 
 #if GGML_SYCL_DNNL
 // Ask oneDNN which implementation it selects for an f16 matmul. This capability
@@ -513,6 +514,8 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_mmid_sched =
             ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEFAULT) & 3;
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
+        g_ggml_sycl_graph_record_threshold =
+            std::max(1, ggml_sycl_get_env("GGML_SYCL_GRAPH_RECORD_THRESHOLD", 1));
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
         g_ggml_sycl_xmx_emulated_hw = ggml_sycl_get_env("GGML_SYCL_XMX_EMULATED_HW", 0);
@@ -639,6 +642,7 @@ static void ggml_check_sycl() try {
 #ifdef GGML_SYCL_GRAPH
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
+        GGML_LOG_INFO("  GGML_SYCL_GRAPH_RECORD_THRESHOLD: %d\n", g_ggml_sycl_graph_record_threshold);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");
 #endif
@@ -9135,6 +9139,7 @@ static bool ggml_sycl_graph_reserve_moe_scratch(
         if (scratch.queue_valid) {
             graph->exec_graph.reset();
             graph->warmup_complete = false;
+            graph->stable_calls = 0;
             scratch.clear();
         }
         return true;
@@ -9167,6 +9172,7 @@ static bool ggml_sycl_graph_reserve_moe_scratch(
     // releasing the old USM buffers.
     graph->exec_graph.reset();
     graph->warmup_complete = false;
+    graph->stable_calls = 0;
     scratch.clear();
     scratch.queue = stream;
     scratch.queue_valid = true;
@@ -9465,6 +9471,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 !ggml_sycl_graph_reserve_moe_scratch(graph, sycl_ctx, cgraph)) {
                 graph->compatible = false;
                 graph->warmup_complete = false;
+                graph->stable_calls = 0;
                 graph->exec_graph.reset();
                 graph->moe_scratch.clear();
                 GGML_LOG_INFO("%s: disabling SYCL graphs because graph-owned MoE scratch could not be reserved\n",
@@ -9476,6 +9483,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 // previous graph shape or a now-incompatible async MoE topology.
                 graph->exec_graph.reset();
                 graph->warmup_complete = false;
+                graph->stable_calls = 0;
                 graph->moe_scratch.clear();
             }
             use_sycl_graph = graph->compatible;
@@ -9489,9 +9497,16 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         bool replay_graph = false;
         bool sycl_graph_update_required = false;
 
+        // Avoid paying graph-recording cost for shapes that only remain stable
+        // for a few calls (common during prefill). Saturate at the configured
+        // threshold so this counter cannot overflow on long decode runs.
+        graph->stable_calls = properties_changed
+            ? 0
+            : std::min(graph->stable_calls, g_ggml_sycl_graph_record_threshold - 1) + 1;
+
         if (!graph->warmup_complete) {
-            // Warmup: need at least 2 calls with no property change on the 2nd call.
-            if (!properties_changed) {
+            // Record only after the graph shape has remained stable for the configured number of calls.
+            if (!properties_changed && graph->stable_calls >= g_ggml_sycl_graph_record_threshold) {
                 graph->warmup_complete = true;
                 replay_graph = true;
                 sycl_graph_update_required = true;
@@ -9501,6 +9516,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             // Post-warmup: replay graph while properties remain stable.
             if (properties_changed) {
                 graph->warmup_complete = false;
+                graph->stable_calls = 0;
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] warmup reset\n");
             } else {
                 replay_graph = true;
