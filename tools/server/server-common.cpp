@@ -1270,13 +1270,37 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    bool force_tool_choice_required)
 {
     json llama_params;
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
+
+    // Optional model-specific server policy. Force the initial tool decision whenever
+    // tools are available. The only exception is a tool-result message at the end of the
+    // request: that is the normal OpenAI tool round-trip signal that the model must now
+    // consume the result and produce a final answer instead of being forced into another call.
+    if (force_tool_choice_required && has_tools) {
+        const auto messages = json_value(body, "messages", json::array());
+        std::string last_role;
+        if (messages.is_array() && !messages.empty() && messages.back().is_object()) {
+            last_role = json_value(messages.back(), "role", std::string());
+        }
+        const bool returning_tool_result = last_role == "tool";
+        const std::string requested_tool_choice = json_value(body, "tool_choice", std::string("auto"));
+        if (!returning_tool_result) {
+            // Override client-supplied values such as "auto" for the initial response.
+            body["tool_choice"] = "required";
+            SRV_INF("[NEMO-TOOL-POLICY] forced tool_choice=required (tools=%zu, last_role=%s, requested=%s)\n",
+                    tools.size(), last_role.empty() ? "none" : last_role.c_str(), requested_tool_choice.c_str());
+        } else {
+            SRV_INF("[NEMO-TOOL-POLICY] preserving tool_choice for tool-result follow-up (tools=%zu, last_role=tool, requested=%s)\n",
+                    tools.size(), requested_tool_choice.c_str());
+        }
+    }
     auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
 
     if (!opt.use_jinja) {

@@ -38,6 +38,7 @@ static void test_stats(testing & t);
 static void test_caps(testing & t);
 static void test_string_parts(testing & t);
 static void test_fuzzing(testing & t);
+static void test_upstream_jinja_regressions(testing & t);
 
 static bool g_python_mode = false;
 
@@ -79,6 +80,7 @@ int main(int argc, char *argv[]) {
         t.test("stats", test_stats);
         t.test("caps", test_caps);
         t.test("string parts", test_string_parts);
+    t.test("upstream Jinja regressions", test_upstream_jinja_regressions);
         t.test("fuzzing", test_fuzzing);
     }
 
@@ -2436,7 +2438,7 @@ static void test_stats(testing & t) {
         jinja::program prog = jinja::parse_from_tokens(lexer_res);
 
         jinja::context ctx(tmpl);
-        jinja::global_from_json(ctx, json{{ "val", vars }}, true);
+        jinja::global_from_json(ctx, json{{ "val", vars }}, jinja::MARK_INPUT);
         ctx.is_get_stats = true;
 
         jinja::runtime runtime(ctx);
@@ -2538,7 +2540,7 @@ static void test_string_parts(testing & t) {
         jinja::program ast = jinja::parse_from_tokens(lexer_res);
 
         jinja::context ctx(tmpl);
-        jinja::global_from_json(ctx, vars, true);
+        jinja::global_from_json(ctx, vars, jinja::MARK_INPUT);
 
         jinja::runtime runtime(ctx);
         return runtime.gather_string_parts(runtime.execute(ast))->as_string();
@@ -2550,14 +2552,61 @@ static void test_string_parts(testing & t) {
                                    json{{"val", json{{"a", "A"}, {"b", "B"}, {"c", "C"}}}});
 
         if (t.assert_true("3 parts after the merge", res.parts.size() == 3)) {
-            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input);
-            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input);
-            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input);
+            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input());
+            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input());
+            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input());
         } else {
             t.log("parts: " + std::to_string(res.parts.size()) + ", rendered: " + json(res.str()).dump());
         }
     });
 
+}
+
+static void test_upstream_jinja_regressions(testing & t) {
+    test_template(t, "comparison chains",
+        "{{ 1 <= x <= 100 }},{{ 1 <= y <= 100 }},{{ 1 < 2 < 3 < 2 }},{{ 1 == 1 != 2 }},{{ 'a' in 'apple' == 'apple' }}",
+        {{"x", 42}, {"y", 500}},
+        "True,False,False,True,True"
+    );
+
+    test_template(t, "comparison chain short-circuit",
+        "{{ 2 < 1 < y }}",
+        json::object(),
+        "False"
+    );
+
+    test_template(t, "string iteration loop metadata",
+        "{% for c in 'abc' %}{{ loop.index }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "132333"
+    );
+
+    test_template(t, "macro caller captured beyond its scope",
+        "{% set ns = namespace(f=none) %}"
+        "{% macro keep() %}{% set ns.f = caller %}{% endmacro %}"
+        "{% macro outer(p) %}{% call keep() %}[{{ p }}]{% endcall %}{% endmacro %}"
+        "{{ outer('a') }}{{ outer('b') }}{{ ns.f() }}{{ ns.f() }}",
+        json::object(),
+        "[b][b]"
+    );
+
+    test_template(t, "recursive macros",
+        "{% macro f(n) %}{% if n < 100 %}{{ f(n + 1) }}{% else %}{{ n }}{% endif %}{% endmacro %}{{ f(0) }}",
+        json::object(),
+        "100"
+    );
+
+    test_template(t, "dict constructor with unpacked keyword arguments",
+        "{% set o = dict(obj, **{k: 2}) %}{{ o|tojson }}",
+        {{"obj", {{"a", 3}, {"b", 1}}}, {"k", "c"}},
+        "{\"a\": 3, \"b\": 1, \"c\": 2}"
+    );
+
+    test_template(t, "unicode whitespace trimming",
+        "[{{ s|trim }}]|[{{ s.strip() }}]|[{{ s.lstrip() }}]|[{{ s.rstrip() }}]",
+        {{"s", "\u3000\u00a0hello\u2003\u202f"}},
+        "[hello]|[hello]|[hello\u2003\u202f]|[\u3000\u00a0hello]"
+    );
 }
 
 static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect) {
@@ -2568,7 +2617,7 @@ static void test_template_cpp(testing & t, const std::string & name, const std::
         jinja::program ast = jinja::parse_from_tokens(lexer_res);
 
         jinja::context ctx(tmpl);
-        jinja::global_from_json(ctx, vars, true);
+        jinja::global_from_json(ctx, vars, jinja::MARK_INPUT);
 
         jinja::runtime runtime(ctx);
 
@@ -2726,7 +2775,7 @@ static bool fuzz_test_template(const std::string & tmpl, const json & vars) {
         auto lexer_res = lexer.tokenize(tmpl);
         jinja::program ast = jinja::parse_from_tokens(lexer_res);
         jinja::context ctx(tmpl);
-        jinja::global_from_json(ctx, vars, true);
+        jinja::global_from_json(ctx, vars, jinja::MARK_INPUT);
         jinja::runtime runtime(ctx);
         const jinja::value results = runtime.execute(ast);
         runtime.gather_string_parts(results);

@@ -697,6 +697,7 @@ struct common_params {
     std::string chat_template = "";                                                                         // NOLINT
     std::vector<std::string> hostnames = {"127.0.0.1"};
     bool use_jinja = true;                                                                                  // NOLINT
+    bool force_nemochonk_tool_choice_required = false; // force tool calls for NemoChonk when tools are supplied
 
     // server CORS params
     std::string cors_origins = "*";
