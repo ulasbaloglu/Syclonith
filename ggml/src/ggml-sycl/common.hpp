@@ -77,6 +77,15 @@ extern int g_ggml_sycl_xmx_max_cols;
 extern int g_ggml_sycl_xmx_glu_max_cols;
 extern int g_ggml_sycl_prioritize_dmmv;
 
+// Upstream device-side MoE scheduling / ESIMD grouped GEMM controls.
+// Keep these independent of the existing Syclonith XMXG and SwiGLU flags.
+extern int g_ggml_sycl_mmid_esimd;
+enum ggml_sycl_mmid_sched_bit {
+    GGML_SYCL_MMID_SCHED_DEVICE    = 1 << 0,
+    GGML_SYCL_MMID_SCHED_UNBOUNDED = 1 << 1,
+};
+extern int g_ggml_sycl_mmid_sched;
+
 // Which quantized weight formats may take the XMX dequant-GEMM paths. A bitmask rather than one
 // flag per path, so a format can be enabled or measured on its own and adding a format is one bit.
 enum ggml_sycl_xmx_gather_type {
@@ -100,6 +109,14 @@ extern int g_ggml_sycl_xmx_gather_types;
 // GGML_SYCL_DYNAMIC_PRECISION picks the operand type, this mask the combinations of that type.
 static constexpr int GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT = 0xff;
 extern int g_ggml_sycl_xmx_gather_shapes;
+
+// Architectures whose XMX combinations may be made available by an XMX-emulation build.
+// ARL-H uses its native subgroup-8 XMX path; this mask defaults to zero.
+enum {
+    GGML_SYCL_XMX_EMULATED_HW_XEHPG = 1 << 0,
+    GGML_SYCL_XMX_EMULATED_HW_XE2   = 1 << 1,
+};
+extern int g_ggml_sycl_xmx_emulated_hw;
 
 // GGML_SYCL_DYNAMIC_PRECISION: operand type of the XMX dequant-GEMM paths. F32 turns them off and
 // keeps the library GEMM in f32. A src1 precision request of an op [TAG_GGML_PREC] is always met.

@@ -67,6 +67,7 @@
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
+#include "ggml-sycl/fused-gemm-device.hpp"
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
@@ -122,8 +123,11 @@ int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
 int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
 int g_ggml_sycl_prioritize_dmmv = 0;
+int g_ggml_sycl_mmid_esimd = 2;
+int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
 int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+int g_ggml_sycl_xmx_emulated_hw = 0;
 int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 static const char * ggml_sycl_dynamic_precision_names[] = { "F16", "BF16", "TF32", "F32" };
@@ -501,9 +505,22 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_xmx_glu_max_cols =
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
+        // 0 disables ESIMD, 1 uses the faster upstream accumulation order, and
+        // 2 reproduces the upstream joint_matrix K-split reduction order bit-for-bit.
+        // Default to mode 2 for conservative numerical parity; mode 1 is opt-in.
+        g_ggml_sycl_mmid_esimd = std::clamp(ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 2), 0, 2);
+        g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
+        g_ggml_sycl_xmx_emulated_hw = ggml_sycl_get_env("GGML_SYCL_XMX_EMULATED_HW", 0);
+#ifndef GGML_SYCL_XMX_EMULATION
+        if (g_ggml_sycl_xmx_emulated_hw != 0) {
+            GGML_LOG_WARN("GGML_SYCL_XMX_EMULATED_HW=%d is ignored: it needs a build with GGML_SYCL_XMX_EMULATION\n",
+                          g_ggml_sycl_xmx_emulated_hw);
+            g_ggml_sycl_xmx_emulated_hw = 0;
+        }
+#endif
         g_ggml_sycl_dynamic_precision =
             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_DEFAULT);
         g_ggml_sycl_dynamic_required_precision =
@@ -627,6 +644,9 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_OPT: %d\n", g_ggml_sycl_enable_optimize);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_TYPES: %d\n", g_ggml_sycl_xmx_gather_types);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
+        GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
+        GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
+        GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
                       ggml_sycl_dynamic_precision_names[g_ggml_sycl_dynamic_precision]);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: %s\n",
@@ -5170,6 +5190,54 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
 }
 
+// Restrict the upstream device-scheduled grouped GEMM to the well-tested Q4_K/Q5_K
+// multi-token prefill case. Single-token decode, MTP/small batches, weighted down-sum,
+// split buffers, non-F32 activations and every unsupported shape retain Syclonith's
+// existing dispatch unchanged.
+static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_context & ctx,
+                                                         const ggml_tensor * dst) {
+#if defined(__INTEL_LLVM_COMPILER)
+    if (dst == nullptr || dst->op != GGML_OP_MUL_MAT_ID || ggml_mul_mat_id_is_sum(dst) ||
+        (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) == 0) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    if (src0 == nullptr || src1 == nullptr || ids == nullptr || src0->data == nullptr ||
+        src1->data == nullptr || ids->data == nullptr || dst->data == nullptr ||
+        ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
+        (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) ||
+        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        src1->ne[2] < 64 || ids->ne[1] != src1->ne[2] || ids->ne[0] <= 0 ||
+        src0->ne[2] <= 0 || src1->ne[0] != src0->ne[0] || dst->ne[0] != src0->ne[1] ||
+        dst->ne[1] != ids->ne[0] || dst->ne[2] != ids->ne[1] ||
+        ids->nb[0] != sizeof(int32_t) || src1->nb[0] != sizeof(float) ||
+        src1->nb[1] != sizeof(float) * (size_t) src1->ne[0] ||
+        dst->nb[0] != sizeof(float) || dst->nb[1] != sizeof(float) * (size_t) dst->ne[0] ||
+        src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+        return false;
+    }
+
+    // Match the upstream path's SoA preference. The reorder is a representation-only
+    // transform; GGUF tensor contents and model weights remain unchanged.
+    opt_for_reorder_id(&ctx, src0);
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const bool reordered = extra != nullptr && extra->optimized_feature.reorder;
+    return ggml_sycl_grouped_dequant_gemm_device_supported(
+        src0->type, reordered, ggml_sycl_src1_prec(dst), src0->ne[2], ids->ne[0], ids->ne[1],
+        src0->ne[1], src0->ne[0], ctx.stream());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 
 // The Qwen4 HC projections use two fixed BF16 matrix-vector shapes. Their up-projection
 // requests F32 activation precision, which the existing BF16 DMMV path cannot honour because
@@ -6482,6 +6550,47 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
         }
     }
+#if defined(__INTEL_LLVM_COMPILER)
+    if (!is_sum && ggml_sycl_mul_mat_id_device_sched_supported(ctx, dst)) {
+        const bool reordered = src0->extra &&
+            ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+        const ggml_sycl_grouped_gemm_rows src1_rows = {
+            (char *) src1->data, nullptr, ne11, nb11, nb12
+        };
+        const ggml_sycl_grouped_gemm_rows dst_rows = {
+            (char *) dst->data, nullptr, ne1, nb1, nb2
+        };
+        if (ggml_sycl_grouped_dequant_gemm_device(
+                src0->type, reordered, src0->data, nb02, src1_rows, ggml_sycl_src1_prec(dst),
+                dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1],
+                ne01, ne10, ctx.pool(), stream)) {
+            // The device schedule omits invalid / dropped routes. Clear those output
+            // slots explicitly, matching the reference MUL_MAT_ID semantics.
+            const char * ids_data = (const char *) ids->data;
+            const size_t ids_nb1 = ids->nb[1];
+            char * dst_data = (char *) dst->data;
+            const int nth = (int) std::min<int64_t>(ne0, 256);
+            stream->parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
+                [=](sycl::nd_item<2> item) {
+                    const int64_t token = item.get_group(0);
+                    const int64_t slot = item.get_group(1);
+                    const int32_t expert = *(const int32_t *) (ids_data + token * ids_nb1 + slot * sizeof(int32_t));
+                    if (expert >= 0 && expert < n_as) return;
+                    float * row = (float *) (dst_data + slot * nb1 + token * nb2);
+                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
+                        row[j] = 0.0f;
+                    }
+                });
+            if (g_ggml_sycl_debug) {
+                GGML_LOG_INFO("SYCL MoE prefill: upstream device scheduler + grouped %s GEMM active (ESIMD mode %d)\n",
+                              src0->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", g_ggml_sycl_mmid_esimd);
+            }
+            return;
+        }
+    }
+#endif
+
     GGML_ASSERT(ggml_sycl_mul_mat_id_needs_sync(dst));
 
     // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
@@ -7327,6 +7436,33 @@ static bool ggml_sycl_match_separate_mmid_swiglu(const ggml_cgraph * cgraph, int
     if (saw_direct_swiglu) {
         miss(reject_reason, nullptr, nullptr, -1, -1, -1);
     }
+    return false;
+}
+
+// The device-scheduled grouped GEMM computes the projections as ordinary MUL_MAT_ID
+// nodes. Do not let Syclonith's fused XMXG gate/up path consume these nodes first; the
+// latter remains available whenever either projection is unsupported by the new path.
+static bool ggml_sycl_mmid_swiglu_device_sched_eligible(ggml_backend_sycl_context & ctx,
+                                                         const ggml_cgraph * cgraph,
+                                                         int node_idx) {
+#if defined(__INTEL_LLVM_COMPILER)
+    if ((g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) == 0) return false;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * up = nullptr;
+    ggml_tensor * glu = nullptr;
+    int last_idx = node_idx;
+    if (ggml_sycl_match_separate_mmid_swiglu(cgraph, node_idx, &gate, &up, &glu, &last_idx)) {
+        return ggml_sycl_mul_mat_id_device_sched_supported(ctx, gate) &&
+               ggml_sycl_mul_mat_id_device_sched_supported(ctx, up);
+    }
+    if (ggml_sycl_match_mmid_swiglu(cgraph, node_idx, &glu, &last_idx)) {
+        return ggml_sycl_mul_mat_id_device_sched_supported(ctx, cgraph->nodes[node_idx]);
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+#endif
     return false;
 }
 
@@ -8550,6 +8686,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         // Both matchers are strict; unsupported scale/bias/LoRA or irregular graphs use
         // the original graph unchanged.
         if (node->op == GGML_OP_MUL_MAT_ID &&
+            !ggml_sycl_mmid_swiglu_device_sched_eligible(*sycl_ctx, cgraph, i) &&
             (ggml_sycl_moe_swiglu_xmxg_enabled() || ggml_sycl_moe_glu_esimd_lowrow_enabled())) {
             ggml_tensor * gate_mmid = nullptr;
             ggml_tensor * up_mmid = nullptr;

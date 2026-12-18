@@ -30,6 +30,16 @@ list(APPEND GGML_SOURCES_SYCL ${SRCS})
 file(GLOB   SRCS "template-instances/fattn-vec*.cpp")
 list(APPEND GGML_SOURCES_SYCL ${SRCS})
 
+# The backported device-scheduled MoE path uses Intel ESIMD/XMX extensions.
+# Keep non-oneAPI SYCL builds on the existing Syclonith kernels.
+if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND NOT DEFINED ENV{ONEAPI_ROOT})
+    list(REMOVE_ITEM GGML_SOURCES_SYCL
+        "${CMAKE_CURRENT_SOURCE_DIR}/fused-gemm-device.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fused-gemm-esimd.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fused-gemm-esimd-xe2.cpp"
+    )
+endif()
+
 target_sources(ggml-sycl PRIVATE ${GGML_HEADERS_SYCL} ${GGML_SOURCES_SYCL})
 
 if (WIN32)
@@ -236,12 +246,16 @@ endif()
 
 if (GGML_SYCL_DEVICE_ARCH)
     message(STATUS "GGML_SYCL_DEVICE_ARCH=${GGML_SYCL_DEVICE_ARCH} (AOT via spir64_gen)")
+    # oneAPI 2026.2 AOT otherwise may ignore the ESIMD per-kernel GRF request,
+    # leaving the new grouped GEMM with too few registers and much lower throughput.
+    # Keep the >4GB device-buffer requirement in the same ocloc -options payload.
+    set(_ggml_sycl_aot_backend_options
+        "-device ${GGML_SYCL_DEVICE_ARCH} -options '-doubleGRF'")
     target_compile_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen
-        "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${GGML_SYCL_DEVICE_ARCH}\""
+        "SHELL:-Xsycl-target-backend=spir64_gen \"${_ggml_sycl_aot_backend_options}\""
     )
-
     # Pass through parallel job (process) count for parallelising the
     # `llvm-foreach -- ocloc` invocation for compiling AOT device images.
     include(ProcessorCount)
@@ -254,7 +268,7 @@ if (GGML_SYCL_DEVICE_ARCH)
     target_link_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen
-        "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${GGML_SYCL_DEVICE_ARCH}\""
+        "SHELL:-Xsycl-target-backend=spir64_gen \"${_ggml_sycl_aot_backend_options}\""
         -fsycl-max-parallel-link-jobs=${GGML_SYCL_MAX_PARALLEL_LINK_JOBS}
     )
 
