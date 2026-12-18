@@ -6110,7 +6110,7 @@ static bool mmid_gpu_counting_sort_rows(
                     }
                     offsets[expert] = expert_rows;
                 }
-                item.barrier(sycl::access::fence_space::global_and_local);
+                sycl::group_barrier(item.get_group());
 
                 if (lane == 0) {
                     int32_t invalid = 0;
@@ -6129,7 +6129,7 @@ static bool mmid_gpu_counting_sort_rows(
                         offsets[n_as] = total_rows;
                     }
                 }
-                item.barrier(sycl::access::fence_space::global_and_local);
+                sycl::group_barrier(item.get_group());
 
                 if (offsets[n_as] >= 0) {
                     for (int64_t expert = (int64_t) lane; expert < n_as; expert += (int64_t) lanes) {

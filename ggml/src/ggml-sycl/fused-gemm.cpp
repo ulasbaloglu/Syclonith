@@ -1130,7 +1130,7 @@ static void fg_bf16_hc_dpas_matvec_launch(const void * weights, const float * x,
                 }
 
                 mx::joint_matrix_store(sg, acc, partial_ptr + split * TM * TN, TN, mx::layout::row_major);
-                item.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item.get_group());
 
                 // Only subgroup zero emits the final row sums. The other seven columns
                 // are equivalent replicas; split partials are reduced in FP32 here.
@@ -1472,7 +1472,7 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     const int ib32 = (int) ((flat & 255) >> 5);
                     decode8<T, REORDERED, Q5>(w, blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int kk = 0; kk < KS; kk += 16) {
                     mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                     mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
@@ -1485,7 +1485,7 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     for (int i = 0; i < C::MT; ++i)
                         for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             for (int i = 0; i < C::MT; ++i) {
                 const int r = sgm * C::MT * 8 + i * 8;
@@ -1623,7 +1623,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         src_rows[r] = 0;
                     }
                 }
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
             }
             T * pa = sa.template get_multi_ptr<sycl::access::decorated::no>().get();
             T * pb = sb.template get_multi_ptr<sycl::access::decorated::no>().get();
@@ -1644,7 +1644,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                 stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT>(
                     lid, rows, n0, K, 0, X, Xe, src_rows_ptr,
                     w_gate, gate_blocks, 0, sa_base, sb_base);
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int k0 = 0; k0 < K; k0 += KS) {
                     auto pa_current = sa_multi + (size_t) current_bank * A_BANK;
                     auto pb_current = sb_multi + (size_t) current_bank * B_BANK;
@@ -1676,7 +1676,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                     }
                     // Protect the newly staged bank before it becomes the next current bank,
                     // and ensure every subgroup has finished reading the current bank.
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     current_bank = 1 - current_bank;
                 }
             } else {
@@ -1705,7 +1705,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         const int ib32 = (int) ((flat & 255) >> 5);
                         decode8<T, REORDERED, Q5>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
                         mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                         mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
@@ -1718,7 +1718,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         for (int i = 0; i < C::MT; ++i)
                             for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             for (int i = 0; i < C::MT; ++i) {
@@ -1745,7 +1745,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
 
             // All gate tiles consumed by this workgroup are now visible. Each workgroup owns
             // disjoint (routed-row, output-column) coordinates, so no cross-group barrier is needed.
-            it.barrier(sycl::access::fence_space::global_and_local);
+            sycl::group_barrier(it.get_group());
 
             // Pass 1: up. Reuse the accumulators and overwrite the temporary gate values in Y.
             for (int i = 0; i < C::MT; ++i)
@@ -1761,7 +1761,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                 stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT>(
                     lid, rows, n0, K, 0, X, Xe, src_rows_ptr,
                     w_up, up_blocks, up_row_offset, sa_base, sb_base);
-                it.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(it.get_group());
                 for (int k0 = 0; k0 < K; k0 += KS) {
                     auto pa_current = sa_multi + (size_t) current_bank * A_BANK;
                     auto pb_current = sb_multi + (size_t) current_bank * B_BANK;
@@ -1787,7 +1787,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                                 sb_base + (size_t) next_bank * B_BANK);
                         }
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     current_bank = 1 - current_bank;
                 }
             } else {
@@ -1816,7 +1816,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         const int ib32 = (int) ((flat & 255) >> 5);
                         decode8<T, REORDERED, Q5>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
                         mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                         mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
@@ -1829,7 +1829,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         for (int i = 0; i < C::MT; ++i)
                             for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
             }
             for (int i = 0; i < C::MT; ++i) {
@@ -1936,7 +1936,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         const int ib32 = (int) ((flat & 255) >> 5);
                         decode8<T, REORDERED, Q5>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
                         mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                         mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
@@ -1949,7 +1949,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         for (int i = 0; i < C::MT; ++i)
                             for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 for (int i = 0; i < C::MT; ++i) {
                     const int r = sgm * C::MT * 8 + i * 8;
@@ -1975,7 +1975,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
 
                 // All gate tiles consumed by this workgroup are now visible. Each workgroup owns
                 // disjoint (routed-row, output-column) coordinates, so no cross-group barrier is needed.
-                it.barrier(sycl::access::fence_space::global_and_local);
+                sycl::group_barrier(it.get_group());
 
                 // Pass 1: up. Reuse the accumulators and overwrite the temporary gate values in Y.
                 for (int i = 0; i < C::MT; ++i)
@@ -1999,7 +1999,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         const int ib32 = (int) ((flat & 255) >> 5);
                         decode8<T, REORDERED, Q5>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
                         mx::joint_matrix<sycl::sub_group, T, mx::use::a, 8, 16, mx::layout::row_major> am[C::MT];
                         mx::joint_matrix<sycl::sub_group, T, mx::use::b, 16, TN, mx::layout::col_major> bm[C::NT];
@@ -2012,7 +2012,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         for (int i = 0; i < C::MT; ++i)
                             for (int j = 0; j < C::NT; ++j) mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                     }
-                    it.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(it.get_group());
                 }
                 for (int i = 0; i < C::MT; ++i) {
                     const int r = sgm * C::MT * 8 + i * 8;
@@ -2034,7 +2034,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         sycl::group_barrier(sg);
                     }
                 }
-            it.barrier(sycl::access::fence_space::global_and_local);
+            sycl::group_barrier(it.get_group());
         });
     });
 }

@@ -84,15 +84,6 @@ static void group_norm_f32(const float* x, float* dst, const int group_size, con
         if (lane_id == 0) {
             s_sum[warp_id] = tmp;
         }
-        /*
-        DPCT1118:1: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065:54: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         sycl::group_barrier(item_ct1.get_group());
         tmp = 0.f;
         for (size_t i = 0; i < nreduce; i += 1)
@@ -123,15 +114,6 @@ static void group_norm_f32(const float* x, float* dst, const int group_size, con
         if (lane_id == 0) {
             s_sum[warp_id] = tmp;
         }
-        /*
-        DPCT1118:2: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065:55: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         sycl::group_barrier(item_ct1.get_group());
         tmp = 0.f;
         for (size_t i = 0; i < nreduce; i += 1)

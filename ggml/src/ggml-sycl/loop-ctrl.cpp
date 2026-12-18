@@ -121,7 +121,7 @@ void ggml_sycl_loop_gate(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                 for (int64_t j = tid; j < rank; j += SYCL_LOOP_GATE_BLOCK_SIZE) {
                     h_cache[j] = hv[j];
                 }
-                item.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item.get_group());
 
                 float g_partial = 0.0f;
                 float f_partial = 0.0f;
