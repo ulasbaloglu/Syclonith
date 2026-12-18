@@ -567,8 +567,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_routed_down = nullptr; // latent MoE: n_embd -> n_expert_latent
     struct ggml_tensor * ffn_routed_up   = nullptr; // latent MoE: n_expert_latent -> n_embd
     struct ggml_tensor * ffn_routed_norm = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
 
     // DSA (deepseek sparse attention)
+    struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
     struct ggml_tensor * indexer_k_norm   = nullptr;
     struct ggml_tensor * indexer_k_norm_b = nullptr;
     struct ggml_tensor * indexer_proj     = nullptr;
@@ -585,6 +588,13 @@ struct llama_layer {
     struct ggml_tensor * index_q_norm = nullptr;
     struct ggml_tensor * index_k_norm = nullptr;
 
+    struct ggml_tensor * hc_moe_read    = nullptr;
+    struct ggml_tensor * hc_attn_read   = nullptr;
+    struct ggml_tensor * hc_attn_write  = nullptr;
+    struct ggml_tensor * hc_attn_mix    = nullptr;
+    struct ggml_tensor * hc_ffn_read    = nullptr;
+    struct ggml_tensor * hc_ffn_write   = nullptr;
+    struct ggml_tensor * hc_ffn_mix     = nullptr;
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
@@ -705,6 +715,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 

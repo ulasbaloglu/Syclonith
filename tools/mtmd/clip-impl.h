@@ -764,6 +764,9 @@ struct clip_image_f32 {
         buf = new_buf;
     }
 
+    // OpenCV-compatible bicubic resize directly in float32, before normalization.
+    void resize_bicubic_opencv(const clip_image_u8 & img, clip_image_size size);
+
     void from_u8(const clip_image_u8 & img) {
         auto size = img.get_size();
         nx_ = size.width;

@@ -86,6 +86,11 @@ enum ggml_sycl_mmid_sched_bit {
 };
 extern int g_ggml_sycl_mmid_sched;
 
+// Default to the faster grouped-MUL_MAT_ID ESIMD accumulation mode and the
+// device-built expert scheduler. Both remain runtime-overridable via env vars.
+static constexpr int GGML_SYCL_MMID_ESIMD_DEFAULT = 1;
+static constexpr int GGML_SYCL_MMID_SCHED_DEFAULT = GGML_SYCL_MMID_SCHED_DEVICE;
+
 // Which quantized weight formats may take the XMX dequant-GEMM paths. A bitmask rather than one
 // flag per path, so a format can be enabled or measured on its own and adding a format is one bit.
 enum ggml_sycl_xmx_gather_type {

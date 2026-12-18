@@ -1644,6 +1644,15 @@ struct clip_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         hparams.rope_theta = 10000.0f;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        hparams.image_longest_edge = hparams.image_size;
+                        get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);
+                        hparams.image_resize_pad = PAD_NONE;
+                        std::string resize_algo_name;
+                        get_string(KEY_IMAGE_RESIZE_ALGO, resize_algo_name, false);
+                        if (resize_algo_name == "bicubic_opencv") {
+                            hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+                            hparams.image_round_half_even = true;
+                        }
                         hparams.set_limit_image_tokens(8, 1024);
                         hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
                     } break;

@@ -123,8 +123,8 @@ int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
 int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
 int g_ggml_sycl_prioritize_dmmv = 0;
-int g_ggml_sycl_mmid_esimd = 2;
-int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
+int g_ggml_sycl_mmid_esimd = GGML_SYCL_MMID_ESIMD_DEFAULT;
+int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEFAULT;
 int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
 int g_ggml_sycl_xmx_emulated_hw = 0;
@@ -505,11 +505,13 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_xmx_glu_max_cols =
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
-        // 0 disables ESIMD, 1 uses the faster upstream accumulation order, and
+        // 0 disables ESIMD, 1 (default) uses the faster accumulation order, and
         // 2 reproduces the upstream joint_matrix K-split reduction order bit-for-bit.
-        // Default to mode 2 for conservative numerical parity; mode 1 is opt-in.
-        g_ggml_sycl_mmid_esimd = std::clamp(ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 2), 0, 2);
-        g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
+        g_ggml_sycl_mmid_esimd = std::clamp(
+            ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", GGML_SYCL_MMID_ESIMD_DEFAULT), 0, 2);
+        // Device scheduling is enabled by default; set the variable to 0 to disable it.
+        g_ggml_sycl_mmid_sched =
+            ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEFAULT) & 3;
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);

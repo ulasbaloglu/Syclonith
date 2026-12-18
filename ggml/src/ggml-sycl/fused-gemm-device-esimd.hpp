@@ -42,7 +42,7 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
                                   dpct::queue_ptr stream);
 
-// GGML_SYCL_MMID_ESIMD: 0 disables ESIMD, 1 uses faster accumulation, 2 (default) preserves the joint_matrix K-split order
+// GGML_SYCL_MMID_ESIMD: 0 disables ESIMD, 1 (default) uses faster accumulation, 2 preserves the joint_matrix K-split order
 bool ggml_sycl_grouped_gemm_esimd_enabled();
 
 #endif // GGML_SYCL_FUSED_GEMM_ESIMD_HPP
