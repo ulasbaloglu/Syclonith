@@ -6755,7 +6755,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
             const bool src0_reordered = src0->extra &&
                 ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-            if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
+            if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                src0->type == GGML_TYPE_IQ3_XXS) {
                 fused_sum = ggml_sycl_grouped_xmxg_q4k_q5k_sum(
                     src0->type, src0_reordered, src0_original, nb02,
                     (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
@@ -6766,7 +6767,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
         if (fused_sum) {
             if (g_ggml_sycl_debug) {
-                GGML_LOG_INFO("SYCL MoE down sum: fused Q4_K/Q5_K XMX weighted-reduction path active\n");
+                GGML_LOG_INFO("SYCL MoE down sum: fused quantized XMX weighted-reduction path active\n");
             }
             return;
         }
