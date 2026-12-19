@@ -79,6 +79,7 @@
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
+#include "ggml-sycl/top-k-mask.hpp"
 #include "ggml-sycl/qsa-select.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
@@ -8367,6 +8368,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_TOP_K:
             ggml_sycl_op_top_k(ctx, dst);
             break;
+        case GGML_OP_TOP_K_MASK:
+            ggml_sycl_op_top_k_mask(ctx, dst);
+            break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             ggml_sycl_op_timestep_embedding(ctx, dst);
             break;
@@ -10407,6 +10411,26 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 src0->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(src0) &&
                 k > 0 && k <= src0->ne[0] && live_count_ok;
+        }
+        case GGML_OP_TOP_K_MASK: {
+            const ggml_tensor * mask = op->src[0];
+            const ggml_tensor * top_k = op->src[1];
+            const ggml_tensor * score = op->src[2];
+            const ggml_tensor * blocks = op->src[3];
+            const ggml_tensor * extra = op->src[4];
+            return mask && top_k &&
+                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                op->type == mask->type && mask->nb[0] == ggml_type_size(mask->type) &&
+                top_k->type == GGML_TYPE_I32 &&
+                top_k->ne[1] % mask->ne[1] == 0 &&
+                top_k->ne[2] % mask->ne[2] == 0 &&
+                top_k->ne[3] % mask->ne[3] == 0 &&
+                (!score || (score->type == GGML_TYPE_F32 &&
+                    score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3])) &&
+                (!blocks || (blocks->type == GGML_TYPE_I32 && blocks->ne[2] == 1 && blocks->ne[3] == 1 &&
+                    (!score || blocks->ne[1] == score->ne[0]))) &&
+                (!extra || (extra->type == GGML_TYPE_I32 &&
+                    extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]));
         }
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
