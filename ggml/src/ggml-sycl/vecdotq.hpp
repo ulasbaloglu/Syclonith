@@ -1740,6 +1740,79 @@ vec_dot_iq3_xxs_q8_1(const void *__restrict__ vbq,
 #endif
 }
 
+// IQ3_XXS MoE DP4A v2: consume the already-loaded Q8_1 activation words and
+// issue independent DP4A accumulations for the four 8-value codebook pairs.
+// The integer result is identical to vec_dot_iq3_xxs_q8_1(); separating the
+// accumulators removes the long serial dependency chain in the original loop.
+static __dpct_inline__ float
+vec_dot_iq3_xxs_q8_1_dp4a_ilp(const void *__restrict__ vbq,
+                             const int * __restrict__ q8_words,
+                             const float q8_d,
+                             const int & iqs,
+                             const uint32_t *iq3xxs_grid) {
+#if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A && QK_K == 256
+    const block_iq3_xxs * bq2 = (const block_iq3_xxs *) vbq;
+    const uint8_t  * q3 = bq2->qs + 8 * iqs;
+    const uint16_t * gas = (const uint16_t *)(bq2->qs + QK_K / 4) + 2 * iqs;
+    const uint32_t aux = gas[0] | (gas[1] << 16);
+
+    const uint32_t sign_bits0 = iq_sign_bits(aux);
+    const uint32_t sign_bits1 = iq_sign_bits(aux >> 7);
+    const uint32_t sign_bits2 = iq_sign_bits(aux >> 14);
+    const uint32_t sign_bits3 = iq_sign_bits(aux >> 21);
+
+    const uint32_t signs00 = iq_sign_mask(sign_bits0);
+    const uint32_t signs01 = iq_sign_mask(sign_bits0 >> 4);
+    const uint32_t signs10 = iq_sign_mask(sign_bits1);
+    const uint32_t signs11 = iq_sign_mask(sign_bits1 >> 4);
+    const uint32_t signs20 = iq_sign_mask(sign_bits2);
+    const uint32_t signs21 = iq_sign_mask(sign_bits2 >> 4);
+    const uint32_t signs30 = iq_sign_mask(sign_bits3);
+    const uint32_t signs31 = iq_sign_mask(sign_bits3 >> 4);
+
+    const uint32_t grid00 = iq3xxs_grid[q3[0]];
+    const uint32_t grid01 = iq3xxs_grid[q3[1]];
+    const uint32_t grid10 = iq3xxs_grid[q3[2]];
+    const uint32_t grid11 = iq3xxs_grid[q3[3]];
+    const uint32_t grid20 = iq3xxs_grid[q3[4]];
+    const uint32_t grid21 = iq3xxs_grid[q3[5]];
+    const uint32_t grid30 = iq3xxs_grid[q3[6]];
+    const uint32_t grid31 = iq3xxs_grid[q3[7]];
+
+    const int w00 = (grid00 ^ signs00) + (signs00 & 0x01010101);
+    const int w01 = (grid01 ^ signs01) + (signs01 & 0x01010101);
+    const int w10 = (grid10 ^ signs10) + (signs10 & 0x01010101);
+    const int w11 = (grid11 ^ signs11) + (signs11 & 0x01010101);
+    const int w20 = (grid20 ^ signs20) + (signs20 & 0x01010101);
+    const int w21 = (grid21 ^ signs21) + (signs21 & 0x01010101);
+    const int w30 = (grid30 ^ signs30) + (signs30 & 0x01010101);
+    const int w31 = (grid31 ^ signs31) + (signs31 & 0x01010101);
+
+    // Each DP4A has its own zero-based accumulator. Integer addition is exact
+    // here (the complete 32-element dot is comfortably within int32 range).
+    const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+    const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+    const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+    const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+    const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+    const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+    const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+    const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+
+    const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+    const float d = (float)bq2->d * (0.5f + (aux >> 28)) * q8_d * 0.5f;
+    return d * sumi;
+#else
+    GGML_UNUSED(vbq);
+    GGML_UNUSED(q8_words);
+    GGML_UNUSED(q8_d);
+    GGML_UNUSED(iqs);
+    GGML_UNUSED(iq3xxs_grid);
+    assert(false);
+    return 0.f;
+#endif
+}
+
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ3_XXS;
 

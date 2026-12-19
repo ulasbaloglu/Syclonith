@@ -1,5 +1,6 @@
 #include <unistd.h>
 #include <cstring>
+#include <cstdlib>
 #include "mmvq.hpp"
 
 #include "ggml.h"
@@ -2719,6 +2720,128 @@ static void launch_mul_mat_vec_q_moe(
     });
 }
 
+// IQ3_XXS MoE DP4A v2. Two output rows share the same quantized activation
+// fragment within each subgroup. The dot product uses eight independent DP4A
+// accumulations (see vec_dot_iq3_xxs_q8_1_dp4a_ilp) and retains the original
+// integer weights, Q8_1 activations and FP32 scale/accumulation semantics.
+static void mul_mat_vec_q_iq3_xxs_moe_dp4a_v2(
+    const void * __restrict__ vx_base, const void * __restrict__ vy_base,
+    float * __restrict__ dst_base, const int32_t * __restrict__ ids_dev,
+    const int ncols, const int nrows,
+    const size_t expert_weight_stride, const size_t dst_row_stride,
+    const size_t src1_row_stride,
+    const sycl::nd_item<3> & item) {
+    static_assert(QK_K == 256 && QI3_XXS / 2 == 8,
+                  "IQ3_XXS DP4A v2 expects eight 32-value sub-blocks per super-block");
+    static_assert(WARP_SIZE >= QI3_XXS / 2 && WARP_SIZE % (QI3_XXS / 2) == 0,
+                  "IQ3_XXS DP4A v2 requires a subgroup divisible into eight-lane groups");
+
+    constexpr int rows_per_subgroup = 2;
+    constexpr int qi = QI3_XXS / 2;
+    constexpr int blocks_per_subgroup = WARP_SIZE / qi;
+
+    const int expert_idx = item.get_group(1);
+    const int expert_id  = ids_dev[expert_idx];
+    const int subgroup_row = item.get_group(2) * item.get_local_range(1) + item.get_local_id(1);
+    const int row0 = subgroup_row * rows_per_subgroup;
+
+    if (row0 >= nrows) {
+        return;
+    }
+
+    char * dst = (char *) dst_base + (size_t) expert_idx * dst_row_stride;
+    if (expert_id == -1) {
+        if (item.get_local_id(2) == 0) {
+            ((float *) dst)[row0] = 0.0f;
+            if (row0 + 1 < nrows) {
+                ((float *) dst)[row0 + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const char * vx = (const char *) vx_base + (size_t) expert_id * expert_weight_stride;
+    const char * vy = (const char *) vy_base + (size_t) expert_idx * src1_row_stride;
+    const block_iq3_xxs * x = (const block_iq3_xxs *) vx;
+    const block_q8_1 * y = (const block_q8_1 *) vy;
+    const int blocks_per_row = ncols / QK_K;
+    const int lane = item.get_local_id(2);
+    const int row1 = row0 + 1;
+    const bool has_row1 = row1 < nrows;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    // Each eight-lane group handles one IQ3_XXS 256-value block. Every lane
+    // owns one Q8_1 32-value activation block (iqs), reused for both rows.
+    for (int i = lane / qi; i < blocks_per_row; i += blocks_per_subgroup) {
+        const int ibx0 = row0 * blocks_per_row + i;
+        const int ibx1 = row1 * blocks_per_row + i;
+        const int iby = i * (QK_K / QK8_1);
+        const int iqs = lane % qi;
+        const block_q8_1 * act = &y[iby + iqs];
+        const int * q8_words = (const int *) act->qs;
+        int q8_cached[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            q8_cached[j] = q8_words[j];
+        }
+        const float q8_d = act->ds[0];
+
+        sum0 += vec_dot_iq3_xxs_q8_1_dp4a_ilp(
+            &x[ibx0], q8_cached, q8_d, iqs, iq3xxs_grid);
+        if (has_row1) {
+            sum1 += vec_dot_iq3_xxs_q8_1_dp4a_ilp(
+                &x[ibx1], q8_cached, q8_d, iqs, iq3xxs_grid);
+        }
+    }
+
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+        sum0 += dpct::permute_sub_group_by_xor(item.get_sub_group(), sum0, mask);
+        sum1 += dpct::permute_sub_group_by_xor(item.get_sub_group(), sum1, mask);
+    }
+
+    if (item.get_local_id(2) == 0) {
+        ((float *) dst)[row0] = sum0;
+        if (has_row1) {
+            ((float *) dst)[row1] = sum1;
+        }
+    }
+}
+
+static void launch_mul_mat_vec_q_iq3_xxs_moe_dp4a_v2(
+    const void * vx_base, const void * vy, const int32_t * ids_dev,
+    float * dst_base, const int ncols, const int nrows, const int n_experts_used,
+    const size_t expert_weight_stride, const size_t dst_row_stride,
+    const size_t src1_row_stride, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    constexpr int rows_per_subgroup = 2;
+    const int block_num_y = ceil_div(nrows, GGML_SYCL_MMV_Y * rows_per_subgroup);
+    const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
+    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_q_iq3_xxs_moe_dp4a_v2(
+                    vx_base, vy, dst_base, ids_dev, ncols, nrows,
+                    expert_weight_stride, dst_row_stride, src1_row_stride, item);
+            });
+    });
+}
+
+static bool ggml_sycl_iq3_xxs_moe_dp4a_v2_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_IQ3_XXS_MOE_DP4A_V2");
+        // Enabled by default; explicitly set the variable to 0 to roll back.
+        const bool result = value == nullptr || std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_IQ3_XXS_MOE_DP4A_V2: %d\n", result ? 1 : 0);
+        return result;
+    }();
+    return enabled;
+}
+
 bool ggml_sycl_mul_mat_vec_q_id(
     enum ggml_type     src0_type,
     const void *       vx_base,
@@ -2815,9 +2938,16 @@ bool ggml_sycl_mul_mat_vec_q_id(
                 expert_weight_stride, dst_row_stride, src1_row_stride, stream);
             return true;
         case GGML_TYPE_IQ3_XXS:
-            launch_mul_mat_vec_q_moe<QK_K, QI3_XXS/2, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1_moe>(
-                vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
+            if (ggml_sycl_iq3_xxs_moe_dp4a_v2_enabled()) {
+                GGML_SYCL_DEBUG("Calling IQ3_XXS MoE DP4A v2 (paired rows, shared Q8_1 activations)\n");
+                launch_mul_mat_vec_q_iq3_xxs_moe_dp4a_v2(
+                    vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+                    expert_weight_stride, dst_row_stride, src1_row_stride, stream);
+            } else {
+                launch_mul_mat_vec_q_moe<QK_K, QI3_XXS/2, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1_moe>(
+                    vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+                    expert_weight_stride, dst_row_stride, src1_row_stride, stream);
+            }
             return true;
         case GGML_TYPE_IQ3_S:
             launch_mul_mat_vec_q_moe<QK_K, QI3_S/2, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1_adapter>(
