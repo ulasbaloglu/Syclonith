@@ -130,6 +130,11 @@ void ggml_sycl_trunc(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 void ggml_sycl_arange(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// Exact F32 ReLU-squared epilogue for the NemoChonk IQ3_XXS MoE path.
+// When has_clamp is true, apply SCALE -> TANH -> SCALE before ReLU -> SQR.
+void ggml_sycl_moe_relu_sqr_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                  ggml_tensor * dst, float scale_in, float scale_out, bool has_clamp);
+
 // fused UNARY(silu|sigmoid|softplus) + MUL; see ggml_sycl_can_fuse() for the accepted shapes
 void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 

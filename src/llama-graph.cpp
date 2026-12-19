@@ -2547,11 +2547,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // down-projection path, even when the build default or runtime flag enables it.
     const bool down_sum_sycl_model_allowed = arch != LLM_ARCH_FLINT;
     const bool down_sum_sycl = down_sum_allowed && down_sum_sycl_setting && down_sum_sycl_model_allowed;
+    static const bool down_sum_iq3_xxs_enabled = [] {
+        const char * e = getenv("GGML_SYCL_MOE_XMXG_IQ3_XXS");
+#if defined(GGML_SYCL_MOE_XMXG_IQ3_XXS_DEFAULT)
+        constexpr bool default_enabled = GGML_SYCL_MOE_XMXG_IQ3_XXS_DEFAULT != 0;
+#else
+        constexpr bool default_enabled = false;
+#endif
+        return e == nullptr ? default_enabled : atoi(e) != 0;
+    }();
     const bool down_sum_common = n_tokens > 1024 && !weight_before_ffn && !down_exps_b && !down_exps_s &&
         arch != LLM_ARCH_MISTRAL4 && loras->empty() &&
         hparams.n_expert_used(il) == (uint32_t) n_expert_used && n_expert_used > 1;
+    // IQ3_XXS has a matching grouped XMX weighted-downsum kernel, but keep graph selection
+    // behind the same explicit opt-in as that kernel until its Arc path is validated.
+    const bool down_sum_sycl_type_ok = down_exps->type == GGML_TYPE_Q4_K ||
+        down_exps->type == GGML_TYPE_Q5_K ||
+        (down_exps->type == GGML_TYPE_IQ3_XXS && down_sum_iq3_xxs_enabled);
     const bool down_sum_sycl_ok = down_sum_sycl && ggml_is_contiguous(down_exps) &&
-        (down_exps->type == GGML_TYPE_Q4_K || down_exps->type == GGML_TYPE_Q5_K) && ggml_is_contiguous(weights);
+        down_sum_sycl_type_ok && ggml_is_contiguous(weights);
     const bool down_sum_cuda_ok = down_sum_cuda_ring &&
         down_exps->nb[2] > down_exps->nb[1]*down_exps->ne[1] &&
         (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable());

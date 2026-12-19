@@ -1445,26 +1445,28 @@ static void append_tiles(const group & gp, std::vector<tile_desc> & tiles) {
     }
 }
 
-template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false> class tiny_kernel;
-template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false> class small_kernel;
-template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false> class large_kernel;
-template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false>
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false> class tiny_kernel;
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false> class small_kernel;
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false> class large_kernel;
+template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false>
 static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_base, size_t expert_stride,
                    const T * X, float * Y, int blocks, int ntiles, int N, int K,
                    const mmid_row_mapping * row_mapping, const float * route_weights,
-                   int n_ids, float * sum_dst) {
+                   int n_ids, float * sum_dst, float relu_sqr_scale_in,
+                   float relu_sqr_scale_out, bool relu_sqr_has_clamp) {
+    static_assert(!(SUMMED && RELU_SQR), "weighted down-sum and ReLU-squared epilogue are mutually exclusive");
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler & h) {
-        // SUMMED stores one 8x8 result per subgroup in the A-bank scratch.
+        // SUMMED and RELU_SQR store one 8x8 result per subgroup in A-bank scratch.
         // BM8 needs a larger scratch allocation than its activation tile alone.
-        constexpr size_t SUM_SCRATCH_ELEMS = (size_t) (WG / SG) * 8 * TN * sizeof(float) / sizeof(T);
-        constexpr size_t SA_ELEMS = SUMMED && std::is_same_v<C, tiny_config> &&
-                                    SUM_SCRATCH_ELEMS > (size_t) BM * LDA
-                                  ? SUM_SCRATCH_ELEMS : (size_t) BM * LDA;
+        constexpr size_t OUTPUT_SCRATCH_ELEMS = (size_t) (WG / SG) * 8 * TN * sizeof(float) / sizeof(T);
+        constexpr size_t SA_ELEMS = (SUMMED || RELU_SQR) &&
+                                    OUTPUT_SCRATCH_ELEMS > (size_t) BM * LDA
+                                  ? OUTPUT_SCRATCH_ELEMS : (size_t) BM * LDA;
         sycl::local_accessor<T, 1> sa(SA_ELEMS, h), sb(BN * LDB, h);
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
@@ -1528,7 +1530,29 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                 if (r >= rows) continue;
                 for (int j = 0; j < C::NT; ++j) {
                     const int c = n0 + sgn * C::NT * TN + j * TN;
-                    if constexpr (SUMMED) {
+                    if constexpr (RELU_SQR) {
+                        // Apply the model's F32 SCALE/TANH/SCALE/RELU/SQR activation while the
+                        // XMX accumulator tile is still in subgroup-local scratch. The output
+                        // tensor therefore receives the activated values directly.
+                        float * st = reinterpret_cast<float *>(pa) + sgid * 8 * TN;
+                        mx::joint_matrix_store(sg, acc[i][j],
+                            sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
+                            TN, mx::layout::row_major);
+                        sycl::group_barrier(sg);
+                        const int lim = sycl::min(8, rows - r);
+                        const int ln = (int) sg.get_local_linear_id();
+                        for (int rr = 0; rr < lim; ++rr) {
+                            float value = st[rr * TN + ln];
+                            if (relu_sqr_has_clamp) {
+                                value = value * relu_sqr_scale_in;
+                                value = sycl::tanh(value);
+                                value = value * relu_sqr_scale_out;
+                            }
+                            value = sycl::fmax(value, 0.0f);
+                            Ye[(size_t) (r + rr) * N + c + ln] = value * value;
+                        }
+                        sycl::group_barrier(sg);
+                    } else if constexpr (SUMMED) {
                         // The down projection is already weighted by its route coefficient here.
                         // Store the 8x8 accumulator into per-subgroup SLM, then atomically add each
                         // routed row into its token's final output. This avoids materializing the
@@ -1572,33 +1596,40 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
     });
 }
 
-template <class C, typename T, bool Q5, bool SUMMED, bool IQ3XXS = false>
+template <class C, typename T, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false>
 static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void * src0_base,
                           size_t expert_stride, const T * X, float * Y, int blocks,
                           int ntiles, int N, int K, bool reordered,
                           const mmid_row_mapping * row_mapping, const float * route_weights,
-                          int n_ids, float * sum_dst) {
+                          int n_ids, float * sum_dst, float relu_sqr_scale_in,
+                          float relu_sqr_scale_out, bool relu_sqr_has_clamp) {
     if (reordered) {
         if constexpr (std::is_same_v<C, tiny_config>) {
-            launch<C, tiny_kernel<T, true, Q5, SUMMED, IQ3XXS>, T, true, Q5, SUMMED, IQ3XXS>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, tiny_kernel<T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, true, Q5, SUMMED, IQ3XXS>, T, true, Q5, SUMMED, IQ3XXS>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, small_kernel<T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else {
-            launch<C, large_kernel<T, true, Q5, SUMMED, IQ3XXS>, T, true, Q5, SUMMED, IQ3XXS>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, large_kernel<T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         }
     } else {
         if constexpr (std::is_same_v<C, tiny_config>) {
-            launch<C, tiny_kernel<T, false, Q5, SUMMED, IQ3XXS>, T, false, Q5, SUMMED, IQ3XXS>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, tiny_kernel<T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, false, Q5, SUMMED, IQ3XXS>, T, false, Q5, SUMMED, IQ3XXS>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, small_kernel<T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else {
-            launch<C, large_kernel<T, false, Q5, SUMMED, IQ3XXS>, T, false, Q5, SUMMED, IQ3XXS>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, large_kernel<T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         }
     }
 }
@@ -2855,14 +2886,16 @@ static bool run_grouped_swiglu_device_offsets(
     return true;
 }
 
-template <typename T, bool SUMMED, bool IQ3XXS = false>
+template <typename T, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false>
 static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                         const float * src1, float * dst, const int64_t * expert_row_offsets,
                         int64_t n_as, int64_t M, int64_t K, int64_t valid_rows,
                         int blocks, ggml_sycl_pool & pool, dpct::queue_ptr stream,
                         const mmid_row_mapping * row_mapping, const float * route_weights,
                         int n_ids, int64_t n_tokens, float * sum_dst,
-                        bool small_batch_tiles = false) {
+                        bool small_batch_tiles = false, float relu_sqr_scale_in = 1.0f,
+                        float relu_sqr_scale_out = 1.0f, bool relu_sqr_has_clamp = false) {
+    static_assert(!RELU_SQR || (IQ3XXS && !SUMMED), "ReLU-squared epilogue is only valid for non-summed IQ3_XXS GEMM");
     const uint64_t elements64 = (uint64_t) valid_rows * (uint64_t) K;
     if (elements64 > SIZE_MAX / sizeof(T)) return false;
     const size_t elements = (size_t) elements64;
@@ -2948,50 +2981,59 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
 
     if constexpr (IQ3XXS) {
         if (n_tiny_tiles != 0) {
-            launch_layout<tiny_config, T, false, SUMMED, true>(q, tiles_dev.get(), src0_base, expert_stride,
+            launch_layout<tiny_config, T, false, SUMMED, true, RELU_SQR>(q, tiles_dev.get(), src0_base, expert_stride,
                 packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
+                row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
         }
         if (n_small_tiles != 0) {
             const tile_desc * small_begin = tiles_dev.get() + n_tiny_tiles;
-            launch_layout<small_config, T, false, SUMMED, true>(q, small_begin, src0_base, expert_stride,
+            launch_layout<small_config, T, false, SUMMED, true, RELU_SQR>(q, small_begin, src0_base, expert_stride,
                 packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
+                row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
         }
         if (n_large_tiles != 0) {
             const tile_desc * large_begin = tiles_dev.get() + n_tiny_tiles + n_small_tiles;
-            launch_layout<large_config, T, false, SUMMED, true>(q, large_begin, src0_base, expert_stride,
+            launch_layout<large_config, T, false, SUMMED, true, RELU_SQR>(q, large_begin, src0_base, expert_stride,
                 packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-                row_mapping, route_weights, n_ids, sum_dst);
+                row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
         }
     } else {
         const bool q5 = src0_type == GGML_TYPE_Q5_K;
     if (n_tiny_tiles != 0) {
         if (q5) launch_layout<tiny_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
         else    launch_layout<tiny_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
     }
     if (n_small_tiles != 0) {
         const tile_desc * small_begin = tiles_dev.get() + n_tiny_tiles;
         if (q5) launch_layout<small_config, T, true, SUMMED>(q, small_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
         else    launch_layout<small_config, T, false, SUMMED>(q, small_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
     }
 
     if (n_large_tiles != 0) {
         const tile_desc * large_begin = tiles_dev.get() + n_tiny_tiles + n_small_tiles;
         if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
         else    launch_layout<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
     }
     }
     return true;
@@ -3057,9 +3099,11 @@ static bool enabled(ggml_type type) {
 bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const void * src0_base,
                                      size_t expert_stride, const float * src1, int32_t src1_prec, float * dst,
                                      const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K,
-                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (!fg_xmxg::enabled() ||
-        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                     bool relu_sqr, float relu_sqr_scale_in,
+                                     float relu_sqr_scale_out, bool relu_sqr_has_clamp) {
+    if (!fg_xmxg::enabled(src0_type) ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K && src0_type != GGML_TYPE_IQ3_XXS) ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
         return false;
@@ -3092,6 +3136,33 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const v
     const int64_t valid_rows = expert_row_offsets[n_as];
     if (n_active == 0 || valid_rows <= n_active * 64 || valid_rows > total_rows) return false;
 
+    if (relu_sqr && src0_type != GGML_TYPE_IQ3_XXS) return false;
+    if (src0_type == GGML_TYPE_IQ3_XXS) {
+        // IQ3_XXS uses its dedicated packed-A decoder in the grouped XMX kernel.
+        // Keep it behind the type-specific opt-in above; Q4_K/Q5_K retain their existing path.
+        if (relu_sqr) {
+            if (combo == 4) {
+                return fg_xmxg::run_grouped<sycl::half, false, true, true>(src0_type, reordered, src0_base, expert_stride,
+                    src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                    nullptr, nullptr, 0, 0, nullptr, false, relu_sqr_scale_in,
+                    relu_sqr_scale_out, relu_sqr_has_clamp);
+            }
+            using bf16 = sycl::ext::oneapi::bfloat16;
+            return fg_xmxg::run_grouped<bf16, false, true, true>(src0_type, reordered, src0_base, expert_stride,
+                src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                nullptr, nullptr, 0, 0, nullptr, false, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
+        }
+        if (combo == 4) {
+            return fg_xmxg::run_grouped<sycl::half, false, true>(src0_type, reordered, src0_base, expert_stride,
+                src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                nullptr, nullptr, 0, 0, nullptr);
+        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        return fg_xmxg::run_grouped<bf16, false, true>(src0_type, reordered, src0_base, expert_stride,
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+            nullptr, nullptr, 0, 0, nullptr);
+    }
     if (combo == 4) {
         return fg_xmxg::run_grouped<sycl::half, false>(src0_type, reordered, src0_base, expert_stride,
                                                 src1, dst, expert_row_offsets, n_as, M, K,

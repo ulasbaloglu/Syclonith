@@ -304,7 +304,9 @@ if (GGML_SYCL_DEVICE_ARCH)
             GGML_SYCL_MOE_GLU_FUSED_DEFAULT=1
         )
         # IQ3_XXS fused XMX MoE kernels remain opt-in until validated on-device.
-        # Set GGML_SYCL_MOE_XMXG_IQ3_XXS=1 to enable both fused gate/up and weighted down-sum.
-        message(STATUS "GGML_SYCL_DEVICE_ARCH=arl-h: grouped Q4_K/Q5_K XMX MoE enabled by default; IQ3_XXS XMX MoE is opt-in")
+        # Set GGML_SYCL_MOE_XMXG_IQ3_XXS=1 to enable IQ3_XXS grouped XMX GEMM
+        # and weighted down-sum. The exact F32 ReLU-squared epilogue follows that
+        # opt-in by default; GGML_SYCL_MOE_RELU_SQR_FUSED overrides it independently.
+        message(STATUS "GGML_SYCL_DEVICE_ARCH=arl-h: grouped Q4_K/Q5_K XMX MoE enabled by default; IQ3_XXS MoE fusions are opt-in")
     endif()
 endif()

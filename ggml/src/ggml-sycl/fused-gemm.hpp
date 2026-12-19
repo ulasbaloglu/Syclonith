@@ -94,11 +94,14 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
 // Large-row Q4_K/Q5_K MoE XMX kernel adapted from the engine's grouped expert XMX implementation.
 // Default enabled for the ARL-H AOT build; override with GGML_SYCL_MOE_XMXG_Q4K_Q5K=0.
 // Other compatible subgroup-8 builds remain opt-in via GGML_SYCL_MOE_XMXG_Q4K_Q5K=1.
-// Raw and reorder_qw() SoA weight layouts are supported.
+// Raw and reorder_qw() SoA weight layouts are supported. The optional IQ3_XXS ReLU-squared
+// epilogue applies the NemoChonk activation to the F32 XMX accumulator before global output.
 bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const void * src0_base,
                                      size_t expert_stride, const float * src1, int32_t src1_prec, float * dst,
                                      const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K,
-                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream);
+                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                     bool relu_sqr = false, float relu_sqr_scale_in = 1.0f,
+                                     float relu_sqr_scale_out = 1.0f, bool relu_sqr_has_clamp = false);
 // Fused merged gate-up projection + SwiGLU for Q4_K, Q5_K, and IQ3_XXS. M is half the source weight's output rows;
 // the source stores [M gate rows][M up rows], and dst is [valid routed rows, M].
 bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, const void * src0_base,
