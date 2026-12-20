@@ -4464,9 +4464,8 @@ inline bool ggml_sycl_supports_reorder_dmmv(enum ggml_type type) {
 static bool ggml_sycl_iq2_reorder_mmvq_enabled() {
     static const bool enabled = [] {
         const char * value = std::getenv("GGML_SYCL_IQ2_REORDER_MMVQ");
-        // Keep the new IQ2 reorder opt-in until it has been exercised on target hardware.
-        // Set GGML_SYCL_IQ2_REORDER_MMVQ=1 to enable; =0 or unset keeps the established path.
-        return value != nullptr && std::atoi(value) != 0;
+        // Enable reordered IQ2 MMVQ by default; set =0 to use the established path.
+        return value == nullptr || std::atoi(value) != 0;
     }();
     return enabled;
 }
