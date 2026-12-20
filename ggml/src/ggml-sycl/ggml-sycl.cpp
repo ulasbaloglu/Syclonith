@@ -4461,6 +4461,16 @@ inline bool ggml_sycl_supports_reorder_dmmv(enum ggml_type type) {
     }
 }
 
+static bool ggml_sycl_iq2_reorder_mmvq_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_IQ2_REORDER_MMVQ");
+        // Keep the new IQ2 reorder opt-in until it has been exercised on target hardware.
+        // Set GGML_SYCL_IQ2_REORDER_MMVQ=1 to enable; =0 or unset keeps the established path.
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
 inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:
@@ -4471,6 +4481,10 @@ inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+            return ggml_sycl_iq2_reorder_mmvq_enabled();
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
             return true;
@@ -4996,6 +5010,34 @@ static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int
     return true;
 }
 
+// Reorder a slice according to its ggml_sycl_layout table: the first field is
+// planarized at the front and remaining fields are written into their SoA streams.
+template <typename block_t>
+static bool reorder_qw_layout(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
+    using L = ggml_sycl_layout<block_t>;
+    static_assert(L::N > 1 && !L::seg[1].join, "the first field has an independent stream");
+    return reorder_qw_planar<block_t>(
+        __func__, data_device, size, L::seg[0].aos, L::seg[0].size,
+        [](const block_t & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+            const uint8_t * src = reinterpret_cast<const uint8_t *>(&x);
+            for (int f = 1; f < L::N; ++f) {
+                uint8_t * dst = tail + ggml_sycl_layout_at<L>(f, ib, nblocks) - nblocks * L::seg[0].size;
+                for (int j = 0; j < L::seg[f].size; ++j) dst[j] = src[L::seg[f].aos + j];
+            }
+        }, stream);
+}
+
+template <typename F>
+static bool reorder_qw_each_expert(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, F && reorder) {
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (!reorder(data_device + e * expert_bytes, expert_bytes)) {
+            if (e > 0) GGML_ABORT("%s: reorder failed after %lld of %lld experts", __func__, (long long) e, (long long) n_expert);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
     return reorder_qw_planar<block_q2_K>(__func__, data_device, size, offsetof(block_q2_K, qs), QK_K / 4,
@@ -5095,6 +5137,12 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
         switch (src0->type) {
             case GGML_TYPE_Q8_0:
                 return reorder_qw_q8_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ2_XXS:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_xxs>(x, n, stream); });
+            case GGML_TYPE_IQ2_XS:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_xs>(x, n, stream); });
+            case GGML_TYPE_IQ2_S:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_s>(x, n, stream); });
             case GGML_TYPE_Q4_K:
                 return reorder_qw_q4_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q5_K:
@@ -5123,6 +5171,12 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
             return reorder_qw_q5_k(data_device, size, 0, stream);
         case GGML_TYPE_Q6_K:
             return reorder_qw_q6_k(data_device, size, 0, stream);
+        case GGML_TYPE_IQ2_XXS:
+            return reorder_qw_layout<block_iq2_xxs>(data_device, size, stream);
+        case GGML_TYPE_IQ2_XS:
+            return reorder_qw_layout<block_iq2_xs>(data_device, size, stream);
+        case GGML_TYPE_IQ2_S:
+            return reorder_qw_layout<block_iq2_s>(data_device, size, stream);
         case GGML_TYPE_IQ3_XXS:
             return reorder_qw_iq3_xxs(data_device, size, stream);
         case GGML_TYPE_IQ3_S:
@@ -5147,6 +5201,9 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
         return;
     }
 
+    if (src0->type == GGML_TYPE_IQ2_XXS && ((uintptr_t) src0->data % 4 != 0)) {
+        return;
+    }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || extra->optimized_feature.reorder) {
         return;  // Skip permutations and already reordered tensors
@@ -5181,11 +5238,21 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K &&
-        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4) {
+        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 &&
+        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S) {
+        return;
+    }
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) &&
+        !ggml_sycl_iq2_reorder_mmvq_enabled()) {
         return;
     }
     // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
     if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+        return;
+    }
+    // IQ2_XXS reordered DP4A reads its packed sign/scale word as a 32-bit value.
+    // Expert slices with an odd number of 66-byte blocks alternate 2-byte alignment.
+    if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
@@ -5892,6 +5959,10 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     }
 
     if (use_reorder) {
+        if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) {
+            GGML_SYCL_DEBUG("[SYCL] IQ2 reordered MoE DP4A/MMVQ selected: type=%s, ncols=%lld\n",
+                            ggml_type_name(src0->type), (long long) ne10);
+        }
         return ggml_sycl_mul_mat_vec_q_id_reorder(
             src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
             (float *) dst->data, (int) ne10, nrows, n_experts_used,
