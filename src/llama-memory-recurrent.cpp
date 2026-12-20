@@ -75,14 +75,30 @@ llama_memory_recurrent::llama_memory_recurrent(
     p_l.resize(n_layer);
     st_l.resize(n_layer);
 
-    // the stash row of a gated delta net token: k [S_k*H_k], v [S_v*H_v], g [H_v], beta [H_v] (qwen4exp's layers)
-    const int64_t gdn_row = (int64_t) hparams.ssm_d_state * hparams.ssm_n_group +
-                            (int64_t) hparams.ssm_d_state * hparams.ssm_dt_rank + 2 * (int64_t) hparams.ssm_dt_rank;
+    // A stash row contains one GDN update: K [S_k*H_k], V [S_v*H_v],
+    // gate [G*H_v], and beta [H_v]. NemoChonk's V has S_v*H_v elements
+    // (unlike Qwen4's S_v*dt_rank layout) and expands each token into several updates.
+    const int64_t gdn_n_k  = (int64_t) hparams.ssm_d_state * hparams.ssm_n_group;
+    const int64_t gdn_n_v  = model.arch == LLM_ARCH_NEMOCHONK ? gdn_n_k :
+                             (int64_t) hparams.ssm_d_state * hparams.ssm_dt_rank;
+    const int64_t gdn_n_gb = model.arch == LLM_ARCH_NEMOCHONK ? hparams.ssm_n_group :
+                             hparams.ssm_dt_rank;
+    const int64_t gdn_row  = gdn_n_k + gdn_n_v + 2 * gdn_n_gb;
     {
         static const bool enabled = !getenv("LLAMA_GDN_REPLAY") || atoi(getenv("LLAMA_GDN_REPLAY")) != 0;
-        gdn_replay = enabled && n_rs_seq > 0 && n_seq_max == 1 && model.arch == LLM_ARCH_QWEN4EXP &&
-                     hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
-        gdn_w = gdn_replay ? n_rs_seq + 1 : 0;
+        const bool qwen4_replay = model.arch == LLM_ARCH_QWEN4EXP &&
+                hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+        const bool nemochonk_replay = model.arch == LLM_ARCH_NEMOCHONK &&
+                hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_n_group;
+        // NemoChonk's rollback requires replay; do not let the Qwen4 opt-out disable it.
+        gdn_replay = n_rs_seq > 0 && n_seq_max == 1 && (model.arch == LLM_ARCH_NEMOCHONK ?
+                nemochonk_replay : (qwen4_replay && enabled));
+        if (n_rs_seq > 0 && n_seq_max == 1 && model.arch == LLM_ARCH_NEMOCHONK && !nemochonk_replay) {
+            throw std::runtime_error("NemoChonk recurrent rollback requires the expected GDN state layout");
+        }
+        gdn_replay_stride = gdn_replay && nemochonk_replay ?
+                std::max<uint32_t>(1, hparams.ssm_householder_count) : 1;
+        gdn_w = gdn_replay ? (n_rs_seq + 1) * gdn_replay_stride : 0;
     }
 
     for (int i = 0; i < n_layer; i++) {
@@ -160,7 +176,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 
     if (gdn_replay) {
-        LLAMA_LOG_INFO("%s: gated delta net states committed by replay: S without rollback planes, windows of up to %u tokens kept as inputs\n", __func__, gdn_w);
+        LLAMA_LOG_INFO("%s: gated delta net states committed by replay: S without rollback planes, windows of up to %u GDN updates (%u per logical token) kept as inputs\n",
+                __func__, gdn_w, gdn_replay_stride);
     }
 
     {
@@ -199,12 +216,13 @@ void llama_memory_recurrent::clear(bool data) {
 }
 
 void llama_memory_recurrent::gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens) {
-    const bool defer = n_seq_tokens <= gdn_w;
+    const uint32_t n_gdn_updates = n_seq_tokens * gdn_replay_stride;
+    const bool defer = n_gdn_updates <= gdn_w;
     ctl[0] = (int32_t) replay_n;
     ctl[1] = (int32_t) replay_half;
     ctl[2] = defer ? 1 : 0;
     if (defer) {
-        replay_n    = n_seq_tokens;
+        replay_n    = n_gdn_updates;
         replay_half = 1 - replay_half;
     } else {
         replay_n = 0;
@@ -259,13 +277,14 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 // pending rollback is single-use
                 const bool pending = rs_idx[seq_id] != 0;
                 // the deferred S states can only drop tokens still kept as inputs
-                if (gdn_replay && rollback > (llama_pos) replay_n) {
+                const uint32_t rollback_gdn = (uint32_t) rollback * gdn_replay_stride;
+                if (gdn_replay && rollback_gdn > replay_n) {
                     return false;
                 }
                 if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     if (gdn_replay) {
-                        replay_n -= (uint32_t) rollback;
+                        replay_n -= rollback_gdn;
                     }
                     cell.pos = p0 - 1;
                     return true;
@@ -830,6 +849,12 @@ size_t llama_memory_recurrent::size_s_bytes() const {
             size_s_bytes += ggml_nbytes(s);
         }
     }
+    // The deferred GDN inputs are part of the recurrent S state footprint.
+    for (const auto & stash : st_l) {
+        if (stash != nullptr) {
+            size_s_bytes += ggml_nbytes(stash);
+        }
+    }
 
     return size_s_bytes;
 }
@@ -1278,7 +1303,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             uint32_t n = 0;
             io.read(&n, sizeof(n));
             if (n > gdn_w) {
-                LLAMA_LOG_ERROR("%s: %u gated delta net tokens to replay, more than %u\n", __func__, n, gdn_w);
+                LLAMA_LOG_ERROR("%s: %u gated delta net updates to replay, more than %u\n", __func__, n, gdn_w);
                 return false;
             }
             for (uint32_t il = 0; il < n_layer; ++il) {

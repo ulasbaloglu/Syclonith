@@ -449,7 +449,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    // Deferred GDN replay keeps only the committed S row; the usual recurrent
+    // copy index selects the R/P rollback plane and must not be applied to S.
+    auto * state_rows = inp->gdn_ctl ?
+        build_rs(states, inp->s_copy_s_main, inp->s_copy_s_extra, hparams.n_embd_s(), s,
+                 inp->mctx->get_n_rs(), inp->mctx->get_head(), inp->mctx->get_size(), inp->mctx->get_rs_z()) :
+        build_rs(inp, states, hparams.n_embd_s(), s);
+    auto * state = ggml_reshape_4d(ctx0, state_rows, d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),

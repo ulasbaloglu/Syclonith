@@ -490,6 +490,11 @@ static bool htp_kparams_solve_gated_delta_net(
     const struct ggml_tensor * op,
     struct htp_gdn_kernel_params * kparams
 ) {
+    // The Hexagon GDN kernels consume only the original six inputs.
+    // Deferred replay must be routed to a backend that implements src[6]/src[7].
+    if (op->src[6] != nullptr || op->src[7] != nullptr) {
+        return false;
+    }
     if (opt_gdn_select < 1) {
         return false;
     }

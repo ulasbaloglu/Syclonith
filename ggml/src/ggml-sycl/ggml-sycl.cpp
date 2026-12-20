@@ -10516,10 +10516,42 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_GATED_LINEAR_ATTN:
-        case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                const ggml_tensor * stash = op->src[6];
+                const ggml_tensor * ctl   = op->src[7];
+                const int64_t S_v = op->src[2]->ne[0];
+
+                // The SYCL GDN kernel is instantiated for these state widths.
+                if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                    return false;
+                }
+
+                // Ordinary GDN remains unchanged. Replay is supported only by the
+                // single-sequence, K=1 path implemented in gated_delta_net.cpp.
+                if (stash == nullptr && ctl == nullptr) {
+                    return true;
+                }
+                if (stash == nullptr || ctl == nullptr ||
+                    ggml_get_op_params_i32(op, 0) != 1 || op->src[2]->ne[3] != 1) {
+                    return false;
+                }
+
+                const int64_t expected_row =
+                    op->src[1]->ne[0] * op->src[1]->ne[1] +
+                    op->src[2]->ne[0] * op->src[2]->ne[1] +
+                    op->src[3]->ne[0] * op->src[2]->ne[1] +
+                    op->src[2]->ne[1];
+
+                return stash->type == GGML_TYPE_F32 &&
+                       ggml_is_contiguous(stash) && stash->ne[0] == expected_row &&
+                       stash->ne[1] > 0 && stash->ne[1] % 2 == 0 &&
+                       ctl->type == GGML_TYPE_I32 && ggml_is_contiguous(ctl) &&
+                       ggml_nelements(ctl) == 3;
+            }
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&

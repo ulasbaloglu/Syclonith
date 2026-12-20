@@ -108,12 +108,14 @@ public:
 
     std::vector<mem_cell> cells;
 
-    // deferred commit of the gated delta net states (ggml_gated_delta_net_set_replay), instead of the n_rs_seq
-    // snapshot planes of S (each the size of S): one sequence, a speculative decoder's windows of at most
-    // gdn_w = n_rs_seq + 1 tokens keep their inputs (st_l), and the next graph replays the replay_n kept ones (those
-    // a rollback left) from half replay_half. R and P keep their planes (small). LLAMA_GDN_REPLAY=0 turns it off
-    bool     gdn_replay  = false;
-    uint32_t gdn_w       = 0;
+    // Deferred commit of the GDN state (ggml_gated_delta_net_set_replay), instead of S snapshot planes.
+    // The stash stores the last gdn_w GDN updates; NemoChonk expands each logical token into
+    // ssm_householder_count updates, so gdn_replay_stride converts between logical tokens and updates.
+    // R/P retain their regular per-token rollback planes. LLAMA_GDN_REPLAY=0 disables this for Qwen4;
+    // NemoChonk requires replay when recurrent rollback is enabled.
+    bool     gdn_replay        = false;
+    uint32_t gdn_w             = 0;
+    uint32_t gdn_replay_stride = 1;
     uint32_t replay_n    = 0;
     uint32_t replay_half = 0;
 

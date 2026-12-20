@@ -233,6 +233,13 @@ llama_context::llama_context(
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
     }
+    // The current GDN replay stash is single-sequence. Do not enable partial rollback
+    // for NemoChonk when the context is configured for parallel sequences.
+    if (cparams.n_rs_seq > 0 && model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max != 1) {
+        LLAMA_LOG_WARN("%s: NemoChonk recurrent rollback currently requires n_seq_max=1; clamping n_rs_seq to 0\n",
+                       __func__);
+        cparams.n_rs_seq = 0;
+    }
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
