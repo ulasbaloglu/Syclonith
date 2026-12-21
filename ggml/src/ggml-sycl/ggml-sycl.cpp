@@ -5275,13 +5275,13 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
 }
 
-// The fused IQ GEMM is limited to at most GGML_SYCL_FG_MAX_N activation rows. Reordering
-// is deliberately opt-in while the prefill path is being benchmarked, because it mutates
-// the device-side weight layout once and all subsequent consumers must honour that flag.
+// The fused IQ GEMM is limited to at most GGML_SYCL_FG_MAX_N activation rows. SoA reordering
+// is enabled by default; set GGML_SYCL_FG_IQ_SOA=0 to disable it for A/B testing. The device-side
+// weight layout is persistent, so all subsequent consumers must honour the reorder flag.
 static bool ggml_sycl_fg_iq_soa_enabled() {
     static const bool enabled = [] {
         const char * value = std::getenv("GGML_SYCL_FG_IQ_SOA");
-        return value != nullptr && std::atoi(value) != 0;
+        return value == nullptr || std::atoi(value) != 0;
     }();
     return enabled;
 }
