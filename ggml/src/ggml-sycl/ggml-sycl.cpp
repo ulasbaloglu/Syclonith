@@ -3320,6 +3320,12 @@ catch (sycl::exception const &exc) {
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
 #endif
 
+// Optional one-time in-place reorder for the IQ SoA fused-GEMM prefill path. Defined next to
+// reorder_qw(), after the format-specific reorder implementations.
+static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggml_tensor * src0,
+                                      const char * src0_data, const ggml_tensor * src1, ggml_tensor * dst,
+                                      int64_t row_diff, int64_t ncols);
+
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -3380,12 +3386,18 @@ inline void ggml_sycl_op_mul_mat_sycl(
     }
 #endif
 
-    // dequantize inside the GEMM instead of writing the f16 weights out and reading them back; src1
-    // goes in its own type, so there is no separate conversion pass
-    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
-        ggml_sycl_fused_dequant_gemm(src0->type, src0_dd_i, src1_ddf_i, src1->type, ggml_sycl_src1_prec(dst), dst_dd_i,
-                                     row_diff, src1_ncols, ne10, ldc, ctx.pool(), stream)) {
-        return;
+    // Dequantize inside the GEMM instead of writing the f16 weights out and reading them back; src1
+    // goes in its own type, so there is no separate conversion pass. IQ2/IQ3 can optionally install
+    // their persistent SoA layout first, allowing the fused A stage to read each field as a stream.
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1]) {
+        opt_for_fused_gemm_iq_soa(&ctx, src0, src0_dd_i, src1, dst, row_diff, src1_ncols);
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const bool src0_reordered = extra != nullptr && extra->optimized_feature.reorder;
+        if (ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type,
+                                         ggml_sycl_src1_prec(dst), dst_dd_i, row_diff, src1_ncols, ne10, ldc,
+                                         ctx.pool(), stream)) {
+            return;
+        }
     }
 
     // the f16 route converts src1 to f16 [TAG_GGML_PREC]
@@ -5260,6 +5272,63 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.reorder = true;
+    }
+}
+
+// The fused IQ GEMM is limited to at most GGML_SYCL_FG_MAX_N activation rows. Reordering
+// is deliberately opt-in while the prefill path is being benchmarked, because it mutates
+// the device-side weight layout once and all subsequent consumers must honour that flag.
+static bool ggml_sycl_fg_iq_soa_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_FG_IQ_SOA");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_sycl_is_fused_iq_soa_type(ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+}
+
+static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggml_tensor * src0,
+                                      const char * src0_data, const ggml_tensor * src1, ggml_tensor * dst,
+                                      int64_t row_diff, int64_t ncols) {
+    if (!ggml_sycl_fg_iq_soa_enabled() || !g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder ||
+        g_ggml_sycl_prioritize_dmmv || src0 == nullptr || src1 == nullptr || dst == nullptr ||
+        !ggml_sycl_is_fused_iq_soa_type(src0->type)) {
+        return;
+    }
+    // This helper is called from a per-device GEMM op. Reordering is safe only when that
+    // pointer is the complete, contiguous tensor, not a split-device or batched sub-slice.
+    if (ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src0_data != (const char *) src0->data ||
+        row_diff != src0->ne[1] || ncols <= 8 || ncols > GGML_SYCL_FG_MAX_N) {
+        return;
+    }
+    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_BF16) {
+        return;
+    }
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0->type) ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0->type, row_diff, ncols, src0->ne[0], row_diff) ||
+        !ggml_sycl_supports_reorder_mmvq(src0->type)) {
+        return;
+    }
+    // IQ2_XXS's reordered decoder reads each packed sign/scale dword as a 32-bit word.
+    if (src0->type == GGML_TYPE_IQ2_XXS && (uintptr_t) src0->data % 4 != 0) {
+        return;
+    }
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra == nullptr || extra->optimized_feature.reorder) {
+        return;
+    }
+    if (reorder_qw(src0, ctx->stream())) {
+        extra->optimized_feature.reorder = true;
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("SYCL fused GEMM: IQ SoA weight layout installed for %s (M=%lld, N=%lld)\n",
+                          ggml_type_name(src0->type), (long long) row_diff, (long long) ncols);
+        }
     }
 }
 

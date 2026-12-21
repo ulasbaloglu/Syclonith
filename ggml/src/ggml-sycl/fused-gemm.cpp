@@ -1,4 +1,5 @@
 #include "fused-gemm.hpp"
+#include "layout.hpp"
 
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -754,6 +755,185 @@ template <> struct fg_soa<block_q6_K> {
 };
 
 
+// IQ SoA access mirrors reorder_qw()'s layout table. Keep field addressing tied to
+// ggml_sycl_layout so reorder and fused-GEMM staging cannot silently diverge.
+template <typename block_q_t> struct fg_soa_view {
+    using L = ggml_sycl_layout<block_q_t>;
+
+    template <int F>
+    static __dpct_inline__ const uint8_t * field(const uint8_t * x, const size_t nblocks,
+                                                const size_t ib, const int inner = 0) {
+        return x + ggml_sycl_layout_at<L>(F, (int64_t) ib, (int64_t) nblocks) + inner;
+    }
+};
+
+static __dpct_inline__ float fg_soa_f16(const uint8_t * p) {
+    return (float) sycl::bit_cast<sycl::half>(*(const uint16_t *) p);
+}
+
+static __dpct_inline__ uint16_t fg_soa_u16(const uint8_t * p) {
+    return *(const uint16_t *) p;
+}
+
+static __dpct_inline__ uint32_t fg_soa_u32(const uint8_t * p) {
+    return (uint32_t) fg_soa_u16(p) | ((uint32_t) fg_soa_u16(p + 2) << 16);
+}
+
+// iq3_s: planar [qs][qh][signs][d + scales]. The k step is one 32-value
+// sub-block within the 256-value superblock; the scale nibble is shared by a pair.
+template <> struct fg_soa<block_iq3_s> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq3_s SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq3_s>;
+        const int       ib8   = kb % (QK_K / 32);
+        const uint8_t * qs    = fg_soa_view<block_iq3_s>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const int       qh    = *fg_soa_view<block_iq3_s>::template field<L::QH>(x, nblocks, ib, ib8);
+        const uint8_t * signs = fg_soa_view<block_iq3_s>::template field<L::SG>(x, nblocks, ib, 4 * ib8);
+        const float     d     = fg_soa_f16(fg_soa_view<block_iq3_s>::template field<L::D>(x, nblocks, ib)) *
+            (1 + 2 * ((*fg_soa_view<block_iq3_s>::template field<L::SC>(x, nblocks, ib, ib8 / 2) >>
+                       (4 * (ib8 % 2))) & 0xf));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t grid1 = iq3s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256)];
+            const uint32_t grid2 = iq3s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256)];
+            const int      sg    = signs[il];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float g1a = (float) ((grid1 >> (16 * j + 0)) & 0xff);
+                const float g1b = (float) ((grid1 >> (16 * j + 8)) & 0xff);
+                const float g2a = (float) ((grid2 >> (16 * j + 0)) & 0xff);
+                const float g2b = (float) ((grid2 >> (16 * j + 8)) & 0xff);
+                const int   si  = 2 * j;
+                a[4 * il + j]     = E::make(d * ((sg & (1 << (si + 0))) ? -g1a : g1a),
+                                            d * ((sg & (1 << (si + 1))) ? -g1b : g1b));
+                a[4 * il + j + 2] = E::make(d * ((sg & (1 << (si + 4))) ? -g2a : g2a),
+                                            d * ((sg & (1 << (si + 5))) ? -g2b : g2b));
+            }
+        }
+    }
+};
+
+// iq3_xxs: [qs + sign/scale words][d]. The auxiliary dword is part of the
+// planar qs stream, not a separate metadata stream.
+template <> struct fg_soa<block_iq3_xxs> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq3_xxs SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq3_xxs>;
+        const int       ib8   = kb % (QK_K / 32);
+        const uint8_t * q3    = fg_soa_view<block_iq3_xxs>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const uint32_t  aux32 = fg_soa_u32(
+            fg_soa_view<block_iq3_xxs>::template field<L::QS>(x, nblocks, ib, QK_K / 4 + 4 * ib8));
+        const float d = fg_soa_f16(fg_soa_view<block_iq3_xxs>::template field<L::D>(x, nblocks, ib)) *
+                        (0.5f + (aux32 >> 28)) * 0.5f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 0]);
+            const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 1]);
+            const uint8_t signs   = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                t[j + 0] = d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                t[j + 4] = d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// iq2_xxs: [qs][d], with four grid bytes and one sign/scale dword per 32-value step.
+template <> struct fg_soa<block_iq2_xxs> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq2_xxs SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq2_xxs>;
+        const int       ib8   = kb % (QK_K / 32);
+        const uint8_t * aux8  = fg_soa_view<block_iq2_xxs>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const uint32_t  aux32 = fg_soa_u32(aux8 + 4);
+        const float     d     = fg_soa_f16(fg_soa_view<block_iq2_xxs>::template field<L::D>(x, nblocks, ib)) *
+                                (0.5f + (aux32 >> 28)) * 0.25f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// iq2_xs: [qs][scales][d]. Each scale byte supplies the two nibble scales
+// for adjacent 32-value steps in the superblock.
+template <> struct fg_soa<block_iq2_xs> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq2_xs SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq2_xs>;
+        const int           ib8 = kb % (QK_K / 32);
+        const uint8_t *     q2  = fg_soa_view<block_iq2_xs>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const float         db  = fg_soa_f16(fg_soa_view<block_iq2_xs>::template field<L::D>(x, nblocks, ib));
+        const uint8_t       sc  = *fg_soa_view<block_iq2_xs>::template field<L::SC>(x, nblocks, ib, ib8);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint16_t  q     = fg_soa_u16(q2 + 2 * il);
+            const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q & 511));
+            const float     d     = db * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t   signs = ksigns_iq2xs[q >> 9];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// iq2_s: [qs][qh][scales][d]. The low grid-index bytes and sign bytes
+// share the qs stream; qh carries the high two grid-index bits.
+template <> struct fg_soa<block_iq2_s> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq2_s SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq2_s>;
+        const int       ib8  = kb % (QK_K / 32);
+        const uint8_t * qs   = fg_soa_view<block_iq2_s>::template field<L::QS>(x, nblocks, ib);
+        const int       qh   = *fg_soa_view<block_iq2_s>::template field<L::QH>(x, nblocks, ib, ib8);
+        const int       sc   = *fg_soa_view<block_iq2_s>::template field<L::SC>(x, nblocks, ib, ib8);
+        const float     db   = fg_soa_f16(fg_soa_view<block_iq2_s>::template field<L::D>(x, nblocks, ib));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid = (const uint8_t *)
+                (iq2s_grid + (qs[4 * ib8 + il] | ((qh << (8 - 2 * il)) & 0x300)));
+            const float d = db * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t signs = qs[QK_K / 8 + 4 * ib8 + il];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+
 // one SG_ROWS x BN output tile: B columns [b0, b0 + BN) of packed_b go to dst columns [n0, n1),
 // n1 - n0 <= BN
 template <typename S, typename block_q_t, bool reordered>
@@ -880,7 +1060,7 @@ static void fused_dequant_gemm_tile(
     }
 }
 
-template <typename S, typename block_q_t>
+template <typename S, typename block_q_t, bool reordered>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,
                                       const int64_t groups_n, const int64_t groups_m, dpct::queue_ptr stream) {
@@ -891,8 +1071,8 @@ static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb *
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(S::SG)]] {
                 const int n0 = item.get_group(0) * S::BN;
-                fused_dequant_gemm_tile<S, block_q_t, false>((const block_q_t *) src0, packed, dst, M, Npad, K, ldd,
-                                                      n0, n0, N, tile_a, tile_c, item);
+                fused_dequant_gemm_tile<S, block_q_t, reordered>((const block_q_t *) src0, packed, dst, M, Npad, K, ldd,
+                                                           n0, n0, N, tile_a, tile_c, item);
             });
     });
 }
@@ -994,9 +1174,9 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
 }
 
 template <typename S>
-static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
-                         float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, ggml_sycl_pool & pool,
-                         dpct::queue_ptr stream) {
+static bool fg_fused_run(ggml_type src0_type, bool reordered, const void * src0, const void * src1,
+                         ggml_type src1_type, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
+                         ggml_sycl_pool & pool, dpct::queue_ptr stream) {
     const int64_t groups_n = (N + S::BN - 1) / S::BN;
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (groups_n * S::BN);
@@ -1012,11 +1192,12 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
     }
 
     const typename S::tsb * packed = packed_b.get();
-    return fg_visit_type(src0_type, false, [&](auto tag) {
-        using block_q_t = typename decltype(tag)::type;
+    return fg_visit_type(src0_type, reordered, [&](auto tag) {
+        using T         = decltype(tag);
+        using block_q_t = typename T::type;
         if constexpr (fg_plain_ok<block_q_t>()) {
-            fused_dequant_gemm_launch<S, block_q_t>(src0, packed, dst, (int) M, (int) N, Npad, (int) K, (int) ldd,
-                                                    groups_n, groups_m, stream);
+            fused_dequant_gemm_launch<S, block_q_t, T::reordered>(src0, packed, dst, (int) M, (int) N, Npad,
+                                                                  (int) K, (int) ldd, groups_n, groups_m, stream);
         }
     });
 }
@@ -1178,14 +1359,15 @@ bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float 
     return false;
 }
 
-bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
-                                  int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
-                                  ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                                  ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N,
+                                  int64_t K, int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
     // every BN columns dequantize A again, so wide N is left to the library GEMM
     bool plain_ok = false;
     fg_visit_type(src0_type, false, [&](auto tag) { plain_ok = fg_plain_ok<typename decltype(tag)::type>(); });
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok) {
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok ||
+        !fg_visit_type(src0_type, src0_reordered, [](auto) {})) {
         return false;
     }
     if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
@@ -1200,7 +1382,8 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        launched = fg_fused_run<decltype(s)>(src0_type, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
+        launched = fg_fused_run<decltype(s)>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd,
+                                              pool, stream);
     });
     return launched;
 }
