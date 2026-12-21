@@ -1570,20 +1570,77 @@ vec_dot_iq2_xxs_q8_1(const void *__restrict__ vbq,
     const uint16_t * q2 = bq2->qs + 4*ib32;
     const uint8_t  * aux8 = (const uint8_t *)q2;
     const int8_t   * q8 = bq8_1[ib32].qs;
-    uint32_t aux32 = q2[2] | (q2[3] << 16);
+    const uint32_t aux32 = q2[2] | (q2[3] << 16);
+#if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A
+    GGML_UNUSED(kmask_iq2xs); // the packed sign byte replaces per-element mask tests
+    // Each IQ2_XXS grid entry contains eight codebook magnitudes packed as bytes. Expand
+    // the two four-byte sign nibbles to signed-byte masks, then accumulate
+    // the original Q8_1 bytes with DP4A. Keep the four codebook groups in
+    // independent partial sums to avoid a long serial dependency chain.
+    const uint8_t sign0 = ksigns_iq2xs[(aux32 >>  0) & 127];
+    const uint8_t sign1 = ksigns_iq2xs[(aux32 >>  7) & 127];
+    const uint8_t sign2 = ksigns_iq2xs[(aux32 >> 14) & 127];
+    const uint8_t sign3 = ksigns_iq2xs[(aux32 >> 21) & 127];
+
+    const uint64_t grid0 = iq2xxs_grid[aux8[0]];
+    const uint64_t grid1 = iq2xxs_grid[aux8[1]];
+    const uint64_t grid2 = iq2xxs_grid[aux8[2]];
+    const uint64_t grid3 = iq2xxs_grid[aux8[3]];
+
+    const uint32_t mask00 = iq_sign_mask(sign0);
+    const uint32_t mask01 = iq_sign_mask(sign0 >> 4);
+    const uint32_t mask10 = iq_sign_mask(sign1);
+    const uint32_t mask11 = iq_sign_mask(sign1 >> 4);
+    const uint32_t mask20 = iq_sign_mask(sign2);
+    const uint32_t mask21 = iq_sign_mask(sign2 >> 4);
+    const uint32_t mask30 = iq_sign_mask(sign3);
+    const uint32_t mask31 = iq_sign_mask(sign3 >> 4);
+
+    const int w00 = ((uint32_t) grid0        ^ mask00) + (mask00 & 0x01010101);
+    const int w01 = ((uint32_t)(grid0 >> 32) ^ mask01) + (mask01 & 0x01010101);
+    const int w10 = ((uint32_t) grid1        ^ mask10) + (mask10 & 0x01010101);
+    const int w11 = ((uint32_t)(grid1 >> 32) ^ mask11) + (mask11 & 0x01010101);
+    const int w20 = ((uint32_t) grid2        ^ mask20) + (mask20 & 0x01010101);
+    const int w21 = ((uint32_t)(grid2 >> 32) ^ mask21) + (mask21 & 0x01010101);
+    const int w30 = ((uint32_t) grid3        ^ mask30) + (mask30 & 0x01010101);
+    const int w31 = ((uint32_t)(grid3 >> 32) ^ mask31) + (mask31 & 0x01010101);
+
+    const int * q8_words = (const int *) q8;
+    const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+    const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+    const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+    const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+    const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+    const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+    const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+    const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+    const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+
+    const float d = (float)bq2->d * (0.5f + (aux32 >> 28)) * bq8_1[ib32].ds[0] * 0.25f;
+    return d * sumi;
+#else
+    // Retain the reference scalar implementation for devices without DP4A.
+    uint32_t scale_aux = aux32;
     int sumi = 0;
     for (int l = 0; l < 4; ++l) {
         const uint8_t * grid = (const uint8_t *)(iq2xxs_grid + aux8[l]);
-        const uint8_t  signs = ksigns_iq2xs[aux32 & 127];
+        const uint8_t signs = ksigns_iq2xs[scale_aux & 127];
         for (int j = 0; j < 8; ++j) {
             sumi += q8[j] * grid[j] * (signs & kmask_iq2xs[j] ? -1 : 1);
         }
         q8 += 8;
-        aux32 >>= 7;
+        scale_aux >>= 7;
     }
-    const float d = (float)bq2->d * (0.5f + aux32) * bq8_1[ib32].ds[0] * 0.25f;
+    const float d = (float)bq2->d * (0.5f + scale_aux) * bq8_1[ib32].ds[0] * 0.25f;
     return d * sumi;
+#endif
 #else
+    GGML_UNUSED(vbq);
+    GGML_UNUSED(bq8_1);
+    GGML_UNUSED(iqs);
+    GGML_UNUSED(iq2xxs_grid);
+    GGML_UNUSED(ksigns_iq2xs);
+    GGML_UNUSED(kmask_iq2xs);
     assert(false);
     return 0.f;
 #endif
@@ -1699,6 +1756,15 @@ vec_dot_iq2_s_q8_1(const void *__restrict__ vbq,
 
 #define VDR_IQ3_XXS_Q8_1_MMVQ 1
 
+// Shared by the ordinary non-reordered IQ3_XXS path and the MoE paired-row
+// kernel. The definition follows below the standard entry point.
+static __dpct_inline__ float
+vec_dot_iq3_xxs_q8_1_dp4a_ilp(const void *__restrict__ vbq,
+                             const int * __restrict__ q8_words,
+                             const float q8_d,
+                             const int & iqs,
+                             const uint32_t *iq3xxs_grid);
+
 static __dpct_inline__ float
 vec_dot_iq3_xxs_q8_1(const void *__restrict__ vbq,
                      const block_q8_1 *__restrict__ bq8_1, const int &iqs,
@@ -1706,40 +1772,103 @@ vec_dot_iq3_xxs_q8_1(const void *__restrict__ vbq,
 #if DPCT_COMPATIBILITY_TEMP >=                                                 \
     MIN_CC_DP4A // lowest compute capability for integer intrinsics
 #if QK_K == 256
-    const block_iq3_xxs * bq2 = (const block_iq3_xxs *) vbq;
-
-    const int ib32 = iqs;
-    const uint8_t  * q3 = bq2->qs + 8*ib32;
-    const uint16_t * gas = (const uint16_t *)(bq2->qs + QK_K/4) + 2*ib32;
-    const int8_t   * q8 = bq8_1[ib32].qs;
-    uint32_t aux32 = gas[0] | (gas[1] << 16);
-    int sumi = 0;
-#pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const uint32_t grid1 = iq3xxs_grid[q3[2*l+0]];
-        const uint32_t grid2 = iq3xxs_grid[q3[2*l+1]];
-        const uint32_t sign_bits = iq_sign_bits(aux32);
-        const uint32_t signs0 = iq_sign_mask(sign_bits);
-        const uint32_t signs1 = iq_sign_mask(sign_bits >> 4);
-        const int grid_l = (grid1 ^ signs0) + (signs0 & 0x01010101);
-        const int grid_h = (grid2 ^ signs1) + (signs1 & 0x01010101);
-        sumi = dpct::dp4a(grid_l, *((const int *)q8 + 0), sumi);
-        sumi = dpct::dp4a(grid_h, *((const int *)q8 + 1), sumi);
-        q8 += 8;
-        aux32 >>= 7;
-    }
-    const float d = (float)bq2->d * (0.5f + aux32) * bq8_1[ib32].ds[0] * 0.5f;
-    return d * sumi;
+    const int * q8_words = (const int *) bq8_1[iqs].qs;
+    return vec_dot_iq3_xxs_q8_1_dp4a_ilp(
+        vbq, q8_words, bq8_1[iqs].ds[0], iqs, iq3xxs_grid);
 #else
+    GGML_UNUSED(vbq);
+    GGML_UNUSED(bq8_1);
+    GGML_UNUSED(iqs);
+    GGML_UNUSED(iq3xxs_grid);
     assert(false);
     return 0.f;
 #endif
 #else
+    GGML_UNUSED(vbq);
+    GGML_UNUSED(bq8_1);
+    GGML_UNUSED(iqs);
+    GGML_UNUSED(iq3xxs_grid);
     assert(false);
     return 0.f;
 #endif
 }
 
+// IQ3_XXS DP4A ILP: consume the Q8_1 activation words and issue independent
+// DP4A accumulations for the four 8-value codebook pairs. Shared by ordinary
+// MMVQ and the MoE paired-row path. The integer result is identical to the
+// serial implementation; separate accumulators shorten its dependency chain.
+static __dpct_inline__ float
+vec_dot_iq3_xxs_q8_1_dp4a_ilp(const void *__restrict__ vbq,
+                             const int * __restrict__ q8_words,
+                             const float q8_d,
+                             const int & iqs,
+                             const uint32_t *iq3xxs_grid) {
+#if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A && QK_K == 256
+    const block_iq3_xxs * bq2 = (const block_iq3_xxs *) vbq;
+    const uint8_t  * q3 = bq2->qs + 8 * iqs;
+    const uint16_t * gas = (const uint16_t *)(bq2->qs + QK_K / 4) + 2 * iqs;
+    const uint32_t aux = gas[0] | (gas[1] << 16);
+
+    const uint32_t sign_bits0 = iq_sign_bits(aux);
+    const uint32_t sign_bits1 = iq_sign_bits(aux >> 7);
+    const uint32_t sign_bits2 = iq_sign_bits(aux >> 14);
+    const uint32_t sign_bits3 = iq_sign_bits(aux >> 21);
+
+    const uint32_t signs00 = iq_sign_mask(sign_bits0);
+    const uint32_t signs01 = iq_sign_mask(sign_bits0 >> 4);
+    const uint32_t signs10 = iq_sign_mask(sign_bits1);
+    const uint32_t signs11 = iq_sign_mask(sign_bits1 >> 4);
+    const uint32_t signs20 = iq_sign_mask(sign_bits2);
+    const uint32_t signs21 = iq_sign_mask(sign_bits2 >> 4);
+    const uint32_t signs30 = iq_sign_mask(sign_bits3);
+    const uint32_t signs31 = iq_sign_mask(sign_bits3 >> 4);
+
+    const uint32_t grid00 = iq3xxs_grid[q3[0]];
+    const uint32_t grid01 = iq3xxs_grid[q3[1]];
+    const uint32_t grid10 = iq3xxs_grid[q3[2]];
+    const uint32_t grid11 = iq3xxs_grid[q3[3]];
+    const uint32_t grid20 = iq3xxs_grid[q3[4]];
+    const uint32_t grid21 = iq3xxs_grid[q3[5]];
+    const uint32_t grid30 = iq3xxs_grid[q3[6]];
+    const uint32_t grid31 = iq3xxs_grid[q3[7]];
+
+    const int w00 = (grid00 ^ signs00) + (signs00 & 0x01010101);
+    const int w01 = (grid01 ^ signs01) + (signs01 & 0x01010101);
+    const int w10 = (grid10 ^ signs10) + (signs10 & 0x01010101);
+    const int w11 = (grid11 ^ signs11) + (signs11 & 0x01010101);
+    const int w20 = (grid20 ^ signs20) + (signs20 & 0x01010101);
+    const int w21 = (grid21 ^ signs21) + (signs21 & 0x01010101);
+    const int w30 = (grid30 ^ signs30) + (signs30 & 0x01010101);
+    const int w31 = (grid31 ^ signs31) + (signs31 & 0x01010101);
+
+    // Each DP4A has its own zero-based accumulator. Integer addition is exact
+    // here (the complete 32-element dot is comfortably within int32 range).
+    const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+    const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+    const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+    const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+    const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+    const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+    const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+    const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+
+    const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+    const float d = (float)bq2->d * (0.5f + (aux >> 28)) * q8_d * 0.5f;
+    return d * sumi;
+#else
+    GGML_UNUSED(vbq);
+    GGML_UNUSED(q8_words);
+    GGML_UNUSED(q8_d);
+    GGML_UNUSED(iqs);
+    GGML_UNUSED(iq3xxs_grid);
+    assert(false);
+    return 0.f;
+#endif
+}
+
+// IQ3 reordered paths use the same exact integer-partial strategy as IQ2:
+// keep codebook/sign expansion and FP32 scale operations unchanged, but avoid
+// chaining all eight DP4A instructions through one accumulator.
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
     static constexpr ggml_type gtype = GGML_TYPE_IQ3_XXS;
 
@@ -1748,30 +1877,55 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
 #if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A && QK_K == 256
         const uint8_t * base = static_cast<const uint8_t *>(vbq);
-        const uint8_t * qs   = base + ibx_offset.first;
-        const uint8_t * q3   = qs + 8 * iqs;
+        const uint8_t * qs = base + ibx_offset.first;
+        const uint8_t * q3 = qs + 8 * iqs;
         const uint16_t * gas = reinterpret_cast<const uint16_t *>(qs + QK_K / 4) + 2 * iqs;
-        const int8_t * q8    = q8_1_quant_ptr + iqs * QK8_1;
-        uint32_t aux32       = gas[0] | (gas[1] << 16);
+        const int * q8_words = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+        const uint32_t aux = gas[0] | (gas[1] << 16);
 
-        int sumi = 0;
-#pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t grid1 = iq3xxs_grid[q3[2*l+0]];
-            const uint32_t grid2 = iq3xxs_grid[q3[2*l+1]];
-            const uint32_t sign_bits = iq_sign_bits(aux32);
-            const uint32_t signs0 = iq_sign_mask(sign_bits);
-            const uint32_t signs1 = iq_sign_mask(sign_bits >> 4);
-            const int grid_l = (grid1 ^ signs0) + (signs0 & 0x01010101);
-            const int grid_h = (grid2 ^ signs1) + (signs1 & 0x01010101);
-            sumi = dpct::dp4a(grid_l, *((const int *) q8 + 0), sumi);
-            sumi = dpct::dp4a(grid_h, *((const int *) q8 + 1), sumi);
-            q8 += 8;
-            aux32 >>= 7;
-        }
+        const uint32_t sb0 = iq_sign_bits(aux);
+        const uint32_t sb1 = iq_sign_bits(aux >> 7);
+        const uint32_t sb2 = iq_sign_bits(aux >> 14);
+        const uint32_t sb3 = iq_sign_bits(aux >> 21);
+        const uint32_t s00 = iq_sign_mask(sb0);
+        const uint32_t s01 = iq_sign_mask(sb0 >> 4);
+        const uint32_t s10 = iq_sign_mask(sb1);
+        const uint32_t s11 = iq_sign_mask(sb1 >> 4);
+        const uint32_t s20 = iq_sign_mask(sb2);
+        const uint32_t s21 = iq_sign_mask(sb2 >> 4);
+        const uint32_t s30 = iq_sign_mask(sb3);
+        const uint32_t s31 = iq_sign_mask(sb3 >> 4);
+
+        const uint32_t g00 = iq3xxs_grid[q3[0]];
+        const uint32_t g01 = iq3xxs_grid[q3[1]];
+        const uint32_t g10 = iq3xxs_grid[q3[2]];
+        const uint32_t g11 = iq3xxs_grid[q3[3]];
+        const uint32_t g20 = iq3xxs_grid[q3[4]];
+        const uint32_t g21 = iq3xxs_grid[q3[5]];
+        const uint32_t g30 = iq3xxs_grid[q3[6]];
+        const uint32_t g31 = iq3xxs_grid[q3[7]];
+
+        const int w00 = (g00 ^ s00) + (s00 & 0x01010101);
+        const int w01 = (g01 ^ s01) + (s01 & 0x01010101);
+        const int w10 = (g10 ^ s10) + (s10 & 0x01010101);
+        const int w11 = (g11 ^ s11) + (s11 & 0x01010101);
+        const int w20 = (g20 ^ s20) + (s20 & 0x01010101);
+        const int w21 = (g21 ^ s21) + (s21 & 0x01010101);
+        const int w30 = (g30 ^ s30) + (s30 & 0x01010101);
+        const int w31 = (g31 ^ s31) + (s31 & 0x01010101);
+
+        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+        const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
 
         const ggml_half d = *reinterpret_cast<const ggml_half *>(base + d_offset.first);
-        return (float) d * (0.5f + aux32) * q8_1_ds[iqs][0] * 0.5f * sumi;
+        return (float) d * (0.5f + (aux >> 28)) * q8_1_ds[iqs][0] * 0.5f * sumi;
 #else
         GGML_UNUSED(vbq);
         GGML_UNUSED(ibx_offset);
@@ -1781,6 +1935,185 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
         GGML_UNUSED(iqs);
         GGML_ABORT("IQ3_XXS reorder vec dot requires dp4a and QK_K == 256");
 #endif
+    }
+};
+
+// Reordered IQ2 dot products. They retain the canonical IQ2 codebook, sign
+// expansion, integer DP4A accumulation and FP32 scale factors; only weight-field
+// addresses differ because reorder_qw_layout() stores the fields in SoA streams.
+// The four codebook chunks are decoded independently and each DP4A starts from
+// zero. Their int32 results are then added before the original FP32 scaling.
+// For these 32-element dots, the full integer sum is far below int32 limits, so
+// this changes instruction dependencies, not the quantised dot-product result.
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XXS> {
+    static constexpr ggml_type gtype = GGML_TYPE_IQ2_XXS;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        GGML_UNUSED(d_offset);
+        const uint8_t * base   = static_cast<const uint8_t *>(vbq);
+        const uint8_t * aux8   = base + ibx_offset.first + 8 * iqs;
+        const int * q8_words   = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+        const uint32_t aux     = *reinterpret_cast<const uint32_t *>(aux8 + 4);
+
+        // Decode the four codebook/sign groups as before, but give every DP4A
+        // its own accumulator.  The integer partial sums are exact and remain
+        // well inside int32 range for a 256-value IQ2 block.
+        const uint32_t sb0 = iq_sign_bits(aux);
+        const uint32_t sb1 = iq_sign_bits(aux >> 7);
+        const uint32_t sb2 = iq_sign_bits(aux >> 14);
+        const uint32_t sb3 = iq_sign_bits(aux >> 21);
+
+        const uint64_t g0 = iq2xxs_grid[aux8[0]];
+        const uint64_t g1 = iq2xxs_grid[aux8[1]];
+        const uint64_t g2 = iq2xxs_grid[aux8[2]];
+        const uint64_t g3 = iq2xxs_grid[aux8[3]];
+
+        const uint32_t s00 = iq_sign_mask(sb0);
+        const uint32_t s01 = iq_sign_mask(sb0 >> 4);
+        const uint32_t s10 = iq_sign_mask(sb1);
+        const uint32_t s11 = iq_sign_mask(sb1 >> 4);
+        const uint32_t s20 = iq_sign_mask(sb2);
+        const uint32_t s21 = iq_sign_mask(sb2 >> 4);
+        const uint32_t s30 = iq_sign_mask(sb3);
+        const uint32_t s31 = iq_sign_mask(sb3 >> 4);
+
+        const int w00 = ((uint32_t) g0 ^ s00) + (s00 & 0x01010101);
+        const int w01 = ((uint32_t) (g0 >> 32) ^ s01) + (s01 & 0x01010101);
+        const int w10 = ((uint32_t) g1 ^ s10) + (s10 & 0x01010101);
+        const int w11 = ((uint32_t) (g1 >> 32) ^ s11) + (s11 & 0x01010101);
+        const int w20 = ((uint32_t) g2 ^ s20) + (s20 & 0x01010101);
+        const int w21 = ((uint32_t) (g2 >> 32) ^ s21) + (s21 & 0x01010101);
+        const int w30 = ((uint32_t) g3 ^ s30) + (s30 & 0x01010101);
+        const int w31 = ((uint32_t) (g3 >> 32) ^ s31) + (s31 & 0x01010101);
+
+        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+        const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+
+        const ggml_half d = *reinterpret_cast<const ggml_half *>(base + ibx_offset.second);
+        return (float) d * (0.5f + (aux >> 28)) * q8_1_ds[iqs][0] * 0.25f * sumi;
+    }
+};
+
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XS> {
+    static constexpr ggml_type gtype = GGML_TYPE_IQ2_XS;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+        const uint16_t * q2 = reinterpret_cast<const uint16_t *>(base + ibx_offset.first) + 4 * iqs;
+        const uint8_t sc = base[ibx_offset.second + iqs];
+        const int * q8_words = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+
+        const uint64_t g0 = iq2xs_grid[q2[0] & 511];
+        const uint64_t g1 = iq2xs_grid[q2[1] & 511];
+        const uint64_t g2 = iq2xs_grid[q2[2] & 511];
+        const uint64_t g3 = iq2xs_grid[q2[3] & 511];
+        const uint32_t sb0 = iq_sign_bits(q2[0] >> 9);
+        const uint32_t sb1 = iq_sign_bits(q2[1] >> 9);
+        const uint32_t sb2 = iq_sign_bits(q2[2] >> 9);
+        const uint32_t sb3 = iq_sign_bits(q2[3] >> 9);
+        const uint32_t s00 = iq_sign_mask(sb0);
+        const uint32_t s01 = iq_sign_mask(sb0 >> 4);
+        const uint32_t s10 = iq_sign_mask(sb1);
+        const uint32_t s11 = iq_sign_mask(sb1 >> 4);
+        const uint32_t s20 = iq_sign_mask(sb2);
+        const uint32_t s21 = iq_sign_mask(sb2 >> 4);
+        const uint32_t s30 = iq_sign_mask(sb3);
+        const uint32_t s31 = iq_sign_mask(sb3 >> 4);
+        const int w00 = ((uint32_t) g0 ^ s00) + (s00 & 0x01010101);
+        const int w01 = ((uint32_t) (g0 >> 32) ^ s01) + (s01 & 0x01010101);
+        const int w10 = ((uint32_t) g1 ^ s10) + (s10 & 0x01010101);
+        const int w11 = ((uint32_t) (g1 >> 32) ^ s11) + (s11 & 0x01010101);
+        const int w20 = ((uint32_t) g2 ^ s20) + (s20 & 0x01010101);
+        const int w21 = ((uint32_t) (g2 >> 32) ^ s21) + (s21 & 0x01010101);
+        const int w30 = ((uint32_t) g3 ^ s30) + (s30 & 0x01010101);
+        const int w31 = ((uint32_t) (g3 >> 32) ^ s31) + (s31 & 0x01010101);
+
+        // Four independent DP4A results per scale group avoid a single
+        // accumulator dependency chain without changing the integer dot.
+        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+        const int sumi0 = (p00 + p01) + (p10 + p11);
+        const int sumi1 = (p20 + p21) + (p30 + p31);
+
+        const float d = (float) *reinterpret_cast<const ggml_half *>(base + d_offset.first) * q8_1_ds[iqs][0] * 0.25f;
+        return d * ((0.5f + (sc & 0xf)) * sumi0 + (0.5f + (sc >> 4)) * sumi1);
+    }
+};
+
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_S> {
+    static constexpr ggml_type gtype = GGML_TYPE_IQ2_S;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+        const uint8_t * qs = base + ibx_offset.first;
+        const uint8_t * signs = qs + QK_K / 8 + 4 * iqs;
+        const int qh = base[ibx_offset.second + iqs];
+        const uint8_t sc = base[d_offset.first + iqs];
+        const int * q8_words = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+
+        const uint32_t * grid0 = reinterpret_cast<const uint32_t *>(iq2s_grid + (qs[4 * iqs + 0] | ((qh << 8) & 0x300)));
+        const uint32_t * grid1 = reinterpret_cast<const uint32_t *>(iq2s_grid + (qs[4 * iqs + 1] | ((qh << 6) & 0x300)));
+        const uint32_t * grid2 = reinterpret_cast<const uint32_t *>(iq2s_grid + (qs[4 * iqs + 2] | ((qh << 4) & 0x300)));
+        const uint32_t * grid3 = reinterpret_cast<const uint32_t *>(iq2s_grid + (qs[4 * iqs + 3] | ((qh << 2) & 0x300)));
+
+        const uint32_t sg00 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[0] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg01 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[0] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg10 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[1] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg11 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[1] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg20 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[2] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg21 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[2] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg30 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[3] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg31 = dpct::vectorized_binary<sycl::uchar4>(
+            ((signs[3] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+
+        const int w00 = dpct::vectorized_binary<sycl::uchar4>(grid0[0] ^ sg00, sg00, std::minus<>());
+        const int w01 = dpct::vectorized_binary<sycl::uchar4>(grid0[1] ^ sg01, sg01, std::minus<>());
+        const int w10 = dpct::vectorized_binary<sycl::uchar4>(grid1[0] ^ sg10, sg10, std::minus<>());
+        const int w11 = dpct::vectorized_binary<sycl::uchar4>(grid1[1] ^ sg11, sg11, std::minus<>());
+        const int w20 = dpct::vectorized_binary<sycl::uchar4>(grid2[0] ^ sg20, sg20, std::minus<>());
+        const int w21 = dpct::vectorized_binary<sycl::uchar4>(grid2[1] ^ sg21, sg21, std::minus<>());
+        const int w30 = dpct::vectorized_binary<sycl::uchar4>(grid3[0] ^ sg30, sg30, std::minus<>());
+        const int w31 = dpct::vectorized_binary<sycl::uchar4>(grid3[1] ^ sg31, sg31, std::minus<>());
+
+        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+        const int sumi0 = (p00 + p01) + (p10 + p11);
+        const int sumi1 = (p20 + p21) + (p30 + p31);
+
+        const float d = (float) *reinterpret_cast<const ggml_half *>(base + d_offset.second) * q8_1_ds[iqs][0] * 0.25f;
+        return d * ((0.5f + (sc & 0xf)) * sumi0 + (0.5f + (sc >> 4)) * sumi1);
     }
 };
 
@@ -1794,21 +2127,52 @@ vec_dot_iq3_s_q8_1(const void *__restrict__ vbq,
     const block_iq3_s * bq2 = (const block_iq3_s *) vbq;
 
     const int ib32 = iqs;
-    const uint8_t  * qs = bq2->qs + 8*ib32;
-    const int8_t   * q8 = bq8_1[ib32].qs;
-    int sumi = 0;
-    for (int l = 0; l < 4; ++l) {
-        const uint32_t grid1 = iq3s_grid[qs[2*l+0] | ((bq2->qh[ib32] << (8 - 2*l)) & 256)];
-        const uint32_t grid2 = iq3s_grid[qs[2*l+1] | ((bq2->qh[ib32] << (7 - 2*l)) & 256)];
-        const uint32_t signs = bq2->signs[4 * ib32 + l];
-        const uint32_t signs0 = iq_sign_mask(signs);
-        const uint32_t signs1 = iq_sign_mask(signs >> 4);
-        const int grid_l = (grid1 ^ signs0) + (signs0 & 0x01010101);
-        const int grid_h = (grid2 ^ signs1) + (signs1 & 0x01010101);
-        sumi = dpct::dp4a(grid_l, *((const int *)q8 + 0), sumi);
-        sumi = dpct::dp4a(grid_h, *((const int *)q8 + 1), sumi);
-        q8 += 8;
-    }
+    const uint8_t * qs = bq2->qs + 8 * ib32;
+    const int * q8_words = (const int *) bq8_1[ib32].qs;
+
+    // Keep all IQ3_S codebook, sign and scale reconstruction unchanged. Only
+    // split the eight exact integer dot products into independent partials.
+    const uint32_t g0 = iq3s_grid[qs[0] | ((bq2->qh[ib32] << 8) & 256)];
+    const uint32_t g1 = iq3s_grid[qs[1] | ((bq2->qh[ib32] << 7) & 256)];
+    const uint32_t g2 = iq3s_grid[qs[2] | ((bq2->qh[ib32] << 6) & 256)];
+    const uint32_t g3 = iq3s_grid[qs[3] | ((bq2->qh[ib32] << 5) & 256)];
+    const uint32_t g4 = iq3s_grid[qs[4] | ((bq2->qh[ib32] << 4) & 256)];
+    const uint32_t g5 = iq3s_grid[qs[5] | ((bq2->qh[ib32] << 3) & 256)];
+    const uint32_t g6 = iq3s_grid[qs[6] | ((bq2->qh[ib32] << 2) & 256)];
+    const uint32_t g7 = iq3s_grid[qs[7] | ((bq2->qh[ib32] << 1) & 256)];
+
+    const uint32_t s0 = bq2->signs[4 * ib32 + 0];
+    const uint32_t s1 = bq2->signs[4 * ib32 + 1];
+    const uint32_t s2 = bq2->signs[4 * ib32 + 2];
+    const uint32_t s3 = bq2->signs[4 * ib32 + 3];
+    const uint32_t m0 = iq_sign_mask(s0);
+    const uint32_t m1 = iq_sign_mask(s0 >> 4);
+    const uint32_t m2 = iq_sign_mask(s1);
+    const uint32_t m3 = iq_sign_mask(s1 >> 4);
+    const uint32_t m4 = iq_sign_mask(s2);
+    const uint32_t m5 = iq_sign_mask(s2 >> 4);
+    const uint32_t m6 = iq_sign_mask(s3);
+    const uint32_t m7 = iq_sign_mask(s3 >> 4);
+
+    const int w0 = (g0 ^ m0) + (m0 & 0x01010101);
+    const int w1 = (g1 ^ m1) + (m1 & 0x01010101);
+    const int w2 = (g2 ^ m2) + (m2 & 0x01010101);
+    const int w3 = (g3 ^ m3) + (m3 & 0x01010101);
+    const int w4 = (g4 ^ m4) + (m4 & 0x01010101);
+    const int w5 = (g5 ^ m5) + (m5 & 0x01010101);
+    const int w6 = (g6 ^ m6) + (m6 & 0x01010101);
+    const int w7 = (g7 ^ m7) + (m7 & 0x01010101);
+
+    const int p0 = dpct::dp4a(w0, q8_words[0], 0);
+    const int p1 = dpct::dp4a(w1, q8_words[1], 0);
+    const int p2 = dpct::dp4a(w2, q8_words[2], 0);
+    const int p3 = dpct::dp4a(w3, q8_words[3], 0);
+    const int p4 = dpct::dp4a(w4, q8_words[4], 0);
+    const int p5 = dpct::dp4a(w5, q8_words[5], 0);
+    const int p6 = dpct::dp4a(w6, q8_words[6], 0);
+    const int p7 = dpct::dp4a(w7, q8_words[7], 0);
+    const int sumi = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+
     const float d =
         (float)bq2->d *
         (1 + 2 * ((bq2->scales[ib32 / 2] >> 4 * (ib32 % 2)) & 0xf)) *
@@ -1826,28 +2190,50 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_S> {
                                      const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
 #if QK_K == 256
-        const uint8_t * base     = static_cast<const uint8_t *>(vbq);
-        const uint8_t * qs       = base + ibx_offset.first + 8 * iqs;
-        const uint8_t * qh       = base + ibx_offset.second;
-        const uint8_t * signs    = base + d_offset.first + 4 * iqs;
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+        const uint8_t * qs = base + ibx_offset.first + 8 * iqs;
+        const uint8_t * qh = base + ibx_offset.second;
+        const uint8_t * signs = base + d_offset.first + 4 * iqs;
         const uint8_t * metadata = base + d_offset.second;
-        const ggml_half d        = *reinterpret_cast<const ggml_half *>(metadata);
-        const uint8_t * scales   = metadata + sizeof(ggml_half);
-        const int8_t * q8        = q8_1_quant_ptr + iqs * QK8_1;
+        const ggml_half d = *reinterpret_cast<const ggml_half *>(metadata);
+        const uint8_t * scales = metadata + sizeof(ggml_half);
+        const int * q8_words = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
 
-        int sumi = 0;
-#pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const uint32_t grid1 = iq3s_grid[qs[2*l+0] | ((qh[iqs] << (8 - 2*l)) & 256)];
-            const uint32_t grid2 = iq3s_grid[qs[2*l+1] | ((qh[iqs] << (7 - 2*l)) & 256)];
-            const uint32_t signs0 = iq_sign_mask(signs[l]);
-            const uint32_t signs1 = iq_sign_mask(signs[l] >> 4);
-            const int grid_l = (grid1 ^ signs0) + (signs0 & 0x01010101);
-            const int grid_h = (grid2 ^ signs1) + (signs1 & 0x01010101);
-            sumi = dpct::dp4a(grid_l, *((const int *) q8 + 0), sumi);
-            sumi = dpct::dp4a(grid_h, *((const int *) q8 + 1), sumi);
-            q8 += 8;
-        }
+        const uint32_t g00 = iq3s_grid[qs[0] | ((qh[iqs] << 8) & 256)];
+        const uint32_t g01 = iq3s_grid[qs[1] | ((qh[iqs] << 7) & 256)];
+        const uint32_t g10 = iq3s_grid[qs[2] | ((qh[iqs] << 6) & 256)];
+        const uint32_t g11 = iq3s_grid[qs[3] | ((qh[iqs] << 5) & 256)];
+        const uint32_t g20 = iq3s_grid[qs[4] | ((qh[iqs] << 4) & 256)];
+        const uint32_t g21 = iq3s_grid[qs[5] | ((qh[iqs] << 3) & 256)];
+        const uint32_t g30 = iq3s_grid[qs[6] | ((qh[iqs] << 2) & 256)];
+        const uint32_t g31 = iq3s_grid[qs[7] | ((qh[iqs] << 1) & 256)];
+        const uint32_t s00 = iq_sign_mask(signs[0]);
+        const uint32_t s01 = iq_sign_mask(signs[0] >> 4);
+        const uint32_t s10 = iq_sign_mask(signs[1]);
+        const uint32_t s11 = iq_sign_mask(signs[1] >> 4);
+        const uint32_t s20 = iq_sign_mask(signs[2]);
+        const uint32_t s21 = iq_sign_mask(signs[2] >> 4);
+        const uint32_t s30 = iq_sign_mask(signs[3]);
+        const uint32_t s31 = iq_sign_mask(signs[3] >> 4);
+
+        const int w00 = (g00 ^ s00) + (s00 & 0x01010101);
+        const int w01 = (g01 ^ s01) + (s01 & 0x01010101);
+        const int w10 = (g10 ^ s10) + (s10 & 0x01010101);
+        const int w11 = (g11 ^ s11) + (s11 & 0x01010101);
+        const int w20 = (g20 ^ s20) + (s20 & 0x01010101);
+        const int w21 = (g21 ^ s21) + (s21 & 0x01010101);
+        const int w30 = (g30 ^ s30) + (s30 & 0x01010101);
+        const int w31 = (g31 ^ s31) + (s31 & 0x01010101);
+
+        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
+        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
+        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
+        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
+        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
+        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
+        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
+        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
+        const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
 
         const float scale = 1 + 2 * ((scales[iqs / 2] >> (4 * (iqs % 2))) & 0xf);
         return (float) d * scale * q8_1_ds[iqs][0] * sumi;

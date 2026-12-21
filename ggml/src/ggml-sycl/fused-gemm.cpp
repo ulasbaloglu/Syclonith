@@ -1,4 +1,5 @@
 #include "fused-gemm.hpp"
+#include "layout.hpp"
 
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -754,6 +755,185 @@ template <> struct fg_soa<block_q6_K> {
 };
 
 
+// IQ SoA access mirrors reorder_qw()'s layout table. Keep field addressing tied to
+// ggml_sycl_layout so reorder and fused-GEMM staging cannot silently diverge.
+template <typename block_q_t> struct fg_soa_view {
+    using L = ggml_sycl_layout<block_q_t>;
+
+    template <int F>
+    static __dpct_inline__ const uint8_t * field(const uint8_t * x, const size_t nblocks,
+                                                const size_t ib, const int inner = 0) {
+        return x + ggml_sycl_layout_at<L>(F, (int64_t) ib, (int64_t) nblocks) + inner;
+    }
+};
+
+static __dpct_inline__ float fg_soa_f16(const uint8_t * p) {
+    return (float) sycl::bit_cast<sycl::half>(*(const uint16_t *) p);
+}
+
+static __dpct_inline__ uint16_t fg_soa_u16(const uint8_t * p) {
+    return *(const uint16_t *) p;
+}
+
+static __dpct_inline__ uint32_t fg_soa_u32(const uint8_t * p) {
+    return (uint32_t) fg_soa_u16(p) | ((uint32_t) fg_soa_u16(p + 2) << 16);
+}
+
+// iq3_s: planar [qs][qh][signs][d + scales]. The k step is one 32-value
+// sub-block within the 256-value superblock; the scale nibble is shared by a pair.
+template <> struct fg_soa<block_iq3_s> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq3_s SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq3_s>;
+        const int       ib8   = kb % (QK_K / 32);
+        const uint8_t * qs    = fg_soa_view<block_iq3_s>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const int       qh    = *fg_soa_view<block_iq3_s>::template field<L::QH>(x, nblocks, ib, ib8);
+        const uint8_t * signs = fg_soa_view<block_iq3_s>::template field<L::SG>(x, nblocks, ib, 4 * ib8);
+        const float     d     = fg_soa_f16(fg_soa_view<block_iq3_s>::template field<L::D>(x, nblocks, ib)) *
+            (1 + 2 * ((*fg_soa_view<block_iq3_s>::template field<L::SC>(x, nblocks, ib, ib8 / 2) >>
+                       (4 * (ib8 % 2))) & 0xf));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t grid1 = iq3s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256)];
+            const uint32_t grid2 = iq3s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256)];
+            const int      sg    = signs[il];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float g1a = (float) ((grid1 >> (16 * j + 0)) & 0xff);
+                const float g1b = (float) ((grid1 >> (16 * j + 8)) & 0xff);
+                const float g2a = (float) ((grid2 >> (16 * j + 0)) & 0xff);
+                const float g2b = (float) ((grid2 >> (16 * j + 8)) & 0xff);
+                const int   si  = 2 * j;
+                a[4 * il + j]     = E::make(d * ((sg & (1 << (si + 0))) ? -g1a : g1a),
+                                            d * ((sg & (1 << (si + 1))) ? -g1b : g1b));
+                a[4 * il + j + 2] = E::make(d * ((sg & (1 << (si + 4))) ? -g2a : g2a),
+                                            d * ((sg & (1 << (si + 5))) ? -g2b : g2b));
+            }
+        }
+    }
+};
+
+// iq3_xxs: [qs + sign/scale words][d]. The auxiliary dword is part of the
+// planar qs stream, not a separate metadata stream.
+template <> struct fg_soa<block_iq3_xxs> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq3_xxs SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq3_xxs>;
+        const int       ib8   = kb % (QK_K / 32);
+        const uint8_t * q3    = fg_soa_view<block_iq3_xxs>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const uint32_t  aux32 = fg_soa_u32(
+            fg_soa_view<block_iq3_xxs>::template field<L::QS>(x, nblocks, ib, QK_K / 4 + 4 * ib8));
+        const float d = fg_soa_f16(fg_soa_view<block_iq3_xxs>::template field<L::D>(x, nblocks, ib)) *
+                        (0.5f + (aux32 >> 28)) * 0.5f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 0]);
+            const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 1]);
+            const uint8_t signs   = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                t[j + 0] = d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                t[j + 4] = d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// iq2_xxs: [qs][d], with four grid bytes and one sign/scale dword per 32-value step.
+template <> struct fg_soa<block_iq2_xxs> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq2_xxs SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq2_xxs>;
+        const int       ib8   = kb % (QK_K / 32);
+        const uint8_t * aux8  = fg_soa_view<block_iq2_xxs>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const uint32_t  aux32 = fg_soa_u32(aux8 + 4);
+        const float     d     = fg_soa_f16(fg_soa_view<block_iq2_xxs>::template field<L::D>(x, nblocks, ib)) *
+                                (0.5f + (aux32 >> 28)) * 0.25f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// iq2_xs: [qs][scales][d]. Each scale byte supplies the two nibble scales
+// for adjacent 32-value steps in the superblock.
+template <> struct fg_soa<block_iq2_xs> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq2_xs SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq2_xs>;
+        const int           ib8 = kb % (QK_K / 32);
+        const uint8_t *     q2  = fg_soa_view<block_iq2_xs>::template field<L::QS>(x, nblocks, ib, 8 * ib8);
+        const float         db  = fg_soa_f16(fg_soa_view<block_iq2_xs>::template field<L::D>(x, nblocks, ib));
+        const uint8_t       sc  = *fg_soa_view<block_iq2_xs>::template field<L::SC>(x, nblocks, ib, ib8);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint16_t  q     = fg_soa_u16(q2 + 2 * il);
+            const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q & 511));
+            const float     d     = db * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t   signs = ksigns_iq2xs[q >> 9];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// iq2_s: [qs][qh][scales][d]. The low grid-index bytes and sign bytes
+// share the qs stream; qh carries the high two grid-index bits.
+template <> struct fg_soa<block_iq2_s> {
+    static constexpr bool supported = true;
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib,
+                                      const int kb, typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq2_s SoA stage assumes 8 sub-blocks per superblock");
+        using L = ggml_sycl_layout<block_iq2_s>;
+        const int       ib8  = kb % (QK_K / 32);
+        const uint8_t * qs   = fg_soa_view<block_iq2_s>::template field<L::QS>(x, nblocks, ib);
+        const int       qh   = *fg_soa_view<block_iq2_s>::template field<L::QH>(x, nblocks, ib, ib8);
+        const int       sc   = *fg_soa_view<block_iq2_s>::template field<L::SC>(x, nblocks, ib, ib8);
+        const float     db   = fg_soa_f16(fg_soa_view<block_iq2_s>::template field<L::D>(x, nblocks, ib));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid = (const uint8_t *)
+                (iq2s_grid + (qs[4 * ib8 + il] | ((qh << (8 - 2 * il)) & 0x300)));
+            const float d = db * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t signs = qs[QK_K / 8 + 4 * ib8 + il];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+
 // one SG_ROWS x BN output tile: B columns [b0, b0 + BN) of packed_b go to dst columns [n0, n1),
 // n1 - n0 <= BN
 template <typename S, typename block_q_t, bool reordered>
@@ -880,7 +1060,7 @@ static void fused_dequant_gemm_tile(
     }
 }
 
-template <typename S, typename block_q_t>
+template <typename S, typename block_q_t, bool reordered>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,
                                       const int64_t groups_n, const int64_t groups_m, dpct::queue_ptr stream) {
@@ -891,8 +1071,8 @@ static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb *
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(S::SG)]] {
                 const int n0 = item.get_group(0) * S::BN;
-                fused_dequant_gemm_tile<S, block_q_t, false>((const block_q_t *) src0, packed, dst, M, Npad, K, ldd,
-                                                      n0, n0, N, tile_a, tile_c, item);
+                fused_dequant_gemm_tile<S, block_q_t, reordered>((const block_q_t *) src0, packed, dst, M, Npad, K, ldd,
+                                                           n0, n0, N, tile_a, tile_c, item);
             });
     });
 }
@@ -994,9 +1174,9 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
 }
 
 template <typename S>
-static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
-                         float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, ggml_sycl_pool & pool,
-                         dpct::queue_ptr stream) {
+static bool fg_fused_run(ggml_type src0_type, bool reordered, const void * src0, const void * src1,
+                         ggml_type src1_type, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
+                         ggml_sycl_pool & pool, dpct::queue_ptr stream) {
     const int64_t groups_n = (N + S::BN - 1) / S::BN;
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (groups_n * S::BN);
@@ -1012,11 +1192,12 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
     }
 
     const typename S::tsb * packed = packed_b.get();
-    return fg_visit_type(src0_type, false, [&](auto tag) {
-        using block_q_t = typename decltype(tag)::type;
+    return fg_visit_type(src0_type, reordered, [&](auto tag) {
+        using T         = decltype(tag);
+        using block_q_t = typename T::type;
         if constexpr (fg_plain_ok<block_q_t>()) {
-            fused_dequant_gemm_launch<S, block_q_t>(src0, packed, dst, (int) M, (int) N, Npad, (int) K, (int) ldd,
-                                                    groups_n, groups_m, stream);
+            fused_dequant_gemm_launch<S, block_q_t, T::reordered>(src0, packed, dst, (int) M, (int) N, Npad,
+                                                                  (int) K, (int) ldd, groups_n, groups_m, stream);
         }
     });
 }
@@ -1178,14 +1359,15 @@ bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float 
     return false;
 }
 
-bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
-                                  int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
-                                  ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                                  ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N,
+                                  int64_t K, int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
     // every BN columns dequantize A again, so wide N is left to the library GEMM
     bool plain_ok = false;
     fg_visit_type(src0_type, false, [&](auto tag) { plain_ok = fg_plain_ok<typename decltype(tag)::type>(); });
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok) {
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok ||
+        !fg_visit_type(src0_type, src0_reordered, [](auto) {})) {
         return false;
     }
     if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
@@ -1200,7 +1382,8 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        launched = fg_fused_run<decltype(s)>(src0_type, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
+        launched = fg_fused_run<decltype(s)>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd,
+                                              pool, stream);
     });
     return launched;
 }
@@ -1283,60 +1466,96 @@ static inline void scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t &
     }
 }
 
-template <typename T, bool REORDERED, bool Q5>
+template <typename T, bool REORDERED, bool Q5, bool IQ3XXS = false>
 static inline void decode8(const uint8_t * w, int64_t blocks, int64_t ibs, int ib32, int sub, T * dst) {
-    const uint8_t * qs;
-    const uint8_t * qh = nullptr;
-    const uint8_t * scales;
-    sycl::half2 dm;
-    if constexpr (Q5) {
+    if constexpr (IQ3XXS) {
+        // IQ3_XXS stores 64 codebook-index bytes followed by 32 packed scale/sign
+        // bytes in qs[96]. The reordered SoA layout keeps all 96 qs bytes per block
+        // contiguous and moves only the FP16 block scale to a trailing array.
+        const uint8_t * qs;
+        float d;
         if constexpr (REORDERED) {
-            const size_t ql_bytes = (size_t) blocks * (QK_K / 2);
-            const size_t qh_bytes = (size_t) blocks * (QK_K / 8);
-            qs = w + (size_t) ibs * (QK_K / 2);
-            qh = w + ql_bytes + (size_t) ibs * (QK_K / 8);
-            scales = w + ql_bytes + qh_bytes + (size_t) ibs * K_SCALE_SIZE;
-            dm = ((const sycl::half2 *) (w + ql_bytes + qh_bytes + (size_t) blocks * K_SCALE_SIZE))[ibs];
+            constexpr size_t QS_BYTES = 3 * QK_K / 8;
+            qs = w + (size_t) ibs * QS_BYTES;
+            d = (float) ((const sycl::half *) (w + (size_t) blocks * QS_BYTES))[ibs];
         } else {
-            const block_q5_K * b = (const block_q5_K *) w + ibs;
-            qs = b->qs;
-            qh = b->qh;
-            scales = b->scales;
-            dm = b->dm;
+            const block_iq3_xxs * blk = (const block_iq3_xxs *) w + ibs;
+            qs = blk->qs;
+            d = (float) blk->d;
+        }
+
+        // Use byte assembly rather than an unaligned uint32_t load: in the raw
+        // GGUF block the qs array begins immediately after the 16-bit d field.
+        const uint8_t * ss = qs + QK_K / 4 + 4 * ib32;
+        const uint32_t aux32 = (uint32_t) ss[0] |
+                               ((uint32_t) ss[1] << 8) |
+                               ((uint32_t) ss[2] << 16) |
+                               ((uint32_t) ss[3] << 24);
+        const float db = d * (0.5f + (float) (aux32 >> 28)) * 0.5f;
+        const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * sub)) & 127];
+        const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + qs[8 * ib32 + 2 * sub + 0]);
+        const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + qs[8 * ib32 + 2 * sub + 1]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float sign1 = (signs & kmask_iq2xs[j]) ? -1.0f : 1.0f;
+            const float sign2 = (signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f;
+            dst[j]     = (T) (db * (float) grid1[j] * sign1);
+            dst[j + 4] = (T) (db * (float) grid2[j] * sign2);
         }
     } else {
-        if constexpr (REORDERED) {
-            const size_t q_bytes = (size_t) blocks * (QK_K / 2);
-            qs = w + (size_t) ibs * (QK_K / 2);
-            scales = w + q_bytes + (size_t) ibs * K_SCALE_SIZE;
-            dm = ((const sycl::half2 *) (w + q_bytes + (size_t) blocks * K_SCALE_SIZE))[ibs];
+        const uint8_t * qs;
+        const uint8_t * qh = nullptr;
+        const uint8_t * scales;
+        sycl::half2 dm;
+        if constexpr (Q5) {
+            if constexpr (REORDERED) {
+                const size_t ql_bytes = (size_t) blocks * (QK_K / 2);
+                const size_t qh_bytes = (size_t) blocks * (QK_K / 8);
+                qs = w + (size_t) ibs * (QK_K / 2);
+                qh = w + ql_bytes + (size_t) ibs * (QK_K / 8);
+                scales = w + ql_bytes + qh_bytes + (size_t) ibs * K_SCALE_SIZE;
+                dm = ((const sycl::half2 *) (w + ql_bytes + qh_bytes + (size_t) blocks * K_SCALE_SIZE))[ibs];
+            } else {
+                const block_q5_K * b = (const block_q5_K *) w + ibs;
+                qs = b->qs;
+                qh = b->qh;
+                scales = b->scales;
+                dm = b->dm;
+            }
         } else {
-            const block_q4_K * b = (const block_q4_K *) w + ibs;
-            qs = b->qs;
-            scales = b->scales;
-            dm = b->dm;
+            if constexpr (REORDERED) {
+                const size_t q_bytes = (size_t) blocks * (QK_K / 2);
+                qs = w + (size_t) ibs * (QK_K / 2);
+                scales = w + q_bytes + (size_t) ibs * K_SCALE_SIZE;
+                dm = ((const sycl::half2 *) (w + q_bytes + (size_t) blocks * K_SCALE_SIZE))[ibs];
+            } else {
+                const block_q4_K * b = (const block_q4_K *) w + ibs;
+                qs = b->qs;
+                scales = b->scales;
+                dm = b->dm;
+            }
         }
-    }
-    uint8_t sc, m;
-    scale_min_k4(ib32, scales, sc, m);
-    const float d = (float) dm[0] * sc;
-    const float min = (float) dm[1] * m;
-    const uint8_t * ql = qs + 32 * (ib32 >> 1) + 8 * sub;
-    const uint8_t * qh8 = nullptr;
-    if constexpr (Q5) qh8 = qh + 8 * sub;
-    const uint8_t hm = (uint8_t) (1u << ib32);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int q = (ib32 & 1) ? (ql[j] >> 4) : (ql[j] & 0x0f);
-        if constexpr (Q5) q |= (qh8[j] & hm) ? 16 : 0;
-        dst[j] = (T) (d * q - min);
+        uint8_t sc, m;
+        scale_min_k4(ib32, scales, sc, m);
+        const float d = (float) dm[0] * sc;
+        const float min = (float) dm[1] * m;
+        const uint8_t * ql = qs + 32 * (ib32 >> 1) + 8 * sub;
+        const uint8_t * qh8 = nullptr;
+        if constexpr (Q5) qh8 = qh + 8 * sub;
+        const uint8_t hm = (uint8_t) (1u << ib32);
+    #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int q = (ib32 & 1) ? (ql[j] >> 4) : (ql[j] & 0x0f);
+            if constexpr (Q5) q |= (qh8[j] & hm) ? 16 : 0;
+            dst[j] = (T) (d * q - min);
+        }
     }
 }
 
 // Stage one K-slice of activations and decoded Q4_K/Q5_K weights into a selected
 // SLM bank. The double-buffered path uses this helper to prepare K+1 in the bank
 // that is not being consumed by the current XMX operations.
-template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT>
+template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool IQ3XXS = false>
 static inline void stage_swiglu_k_tile(
         int lid, int rows, int n0, int K, int k0,
         const T * X, const T * Xe, const int32_t * src_rows,
@@ -1367,7 +1586,7 @@ static inline void stage_swiglu_k_tile(
         const int64_t flat = (int64_t) nr * K + k0;
         const int64_t ibs = flat >> 8;
         const int ib32 = (int) ((flat & 255) >> 5);
-        decode8<T, REORDERED, Q5>(weights, blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+        decode8<T, REORDERED, Q5, IQ3XXS>(weights, blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
     }
 }
 
@@ -1409,26 +1628,28 @@ static void append_tiles(const group & gp, std::vector<tile_desc> & tiles) {
     }
 }
 
-template <typename T, bool REORDERED, bool Q5, bool SUMMED> class tiny_kernel;
-template <typename T, bool REORDERED, bool Q5, bool SUMMED> class small_kernel;
-template <typename T, bool REORDERED, bool Q5, bool SUMMED> class large_kernel;
-template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED>
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false> class tiny_kernel;
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false> class small_kernel;
+template <typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false> class large_kernel;
+template <class C, class Name, typename T, bool REORDERED, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false>
 static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_base, size_t expert_stride,
                    const T * X, float * Y, int blocks, int ntiles, int N, int K,
                    const mmid_row_mapping * row_mapping, const float * route_weights,
-                   int n_ids, float * sum_dst) {
+                   int n_ids, float * sum_dst, float relu_sqr_scale_in,
+                   float relu_sqr_scale_out, bool relu_sqr_has_clamp) {
+    static_assert(!(SUMMED && RELU_SQR), "weighted down-sum and ReLU-squared epilogue are mutually exclusive");
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler & h) {
-        // SUMMED stores one 8x8 result per subgroup in the A-bank scratch.
+        // SUMMED and RELU_SQR store one 8x8 result per subgroup in A-bank scratch.
         // BM8 needs a larger scratch allocation than its activation tile alone.
-        constexpr size_t SUM_SCRATCH_ELEMS = (size_t) (WG / SG) * 8 * TN * sizeof(float) / sizeof(T);
-        constexpr size_t SA_ELEMS = SUMMED && std::is_same_v<C, tiny_config> &&
-                                    SUM_SCRATCH_ELEMS > (size_t) BM * LDA
-                                  ? SUM_SCRATCH_ELEMS : (size_t) BM * LDA;
+        constexpr size_t OUTPUT_SCRATCH_ELEMS = (size_t) (WG / SG) * 8 * TN * sizeof(float) / sizeof(T);
+        constexpr size_t SA_ELEMS = (SUMMED || RELU_SQR) &&
+                                    OUTPUT_SCRATCH_ELEMS > (size_t) BM * LDA
+                                  ? OUTPUT_SCRATCH_ELEMS : (size_t) BM * LDA;
         sycl::local_accessor<T, 1> sa(SA_ELEMS, h), sb(BN * LDB, h);
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
@@ -1470,7 +1691,7 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                     const int64_t flat = (int64_t) nr * K + k0;
                     const int64_t ibs = flat >> 8;
                     const int ib32 = (int) ((flat & 255) >> 5);
-                    decode8<T, REORDERED, Q5>(w, blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                    decode8<T, REORDERED, Q5, IQ3XXS>(w, blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                 }
                 sycl::group_barrier(it.get_group());
                 for (int kk = 0; kk < KS; kk += 16) {
@@ -1492,7 +1713,29 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
                 if (r >= rows) continue;
                 for (int j = 0; j < C::NT; ++j) {
                     const int c = n0 + sgn * C::NT * TN + j * TN;
-                    if constexpr (SUMMED) {
+                    if constexpr (RELU_SQR) {
+                        // Apply the model's F32 SCALE/TANH/SCALE/RELU/SQR activation while the
+                        // XMX accumulator tile is still in subgroup-local scratch. The output
+                        // tensor therefore receives the activated values directly.
+                        float * st = reinterpret_cast<float *>(pa) + sgid * 8 * TN;
+                        mx::joint_matrix_store(sg, acc[i][j],
+                            sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
+                            TN, mx::layout::row_major);
+                        sycl::group_barrier(sg);
+                        const int lim = sycl::min(8, rows - r);
+                        const int ln = (int) sg.get_local_linear_id();
+                        for (int rr = 0; rr < lim; ++rr) {
+                            float value = st[rr * TN + ln];
+                            if (relu_sqr_has_clamp) {
+                                value = value * relu_sqr_scale_in;
+                                value = sycl::tanh(value);
+                                value = value * relu_sqr_scale_out;
+                            }
+                            value = sycl::fmax(value, 0.0f);
+                            Ye[(size_t) (r + rr) * N + c + ln] = value * value;
+                        }
+                        sycl::group_barrier(sg);
+                    } else if constexpr (SUMMED) {
                         // The down projection is already weighted by its route coefficient here.
                         // Store the 8x8 accumulator into per-subgroup SLM, then atomically add each
                         // routed row into its token's final output. This avoids materializing the
@@ -1536,33 +1779,40 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
     });
 }
 
-template <class C, typename T, bool Q5, bool SUMMED>
+template <class C, typename T, bool Q5, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false>
 static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void * src0_base,
                           size_t expert_stride, const T * X, float * Y, int blocks,
                           int ntiles, int N, int K, bool reordered,
                           const mmid_row_mapping * row_mapping, const float * route_weights,
-                          int n_ids, float * sum_dst) {
+                          int n_ids, float * sum_dst, float relu_sqr_scale_in,
+                          float relu_sqr_scale_out, bool relu_sqr_has_clamp) {
     if (reordered) {
         if constexpr (std::is_same_v<C, tiny_config>) {
-            launch<C, tiny_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, tiny_kernel<T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, small_kernel<T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else {
-            launch<C, large_kernel<T, true, Q5, SUMMED>, T, true, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, large_kernel<T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, true, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         }
     } else {
         if constexpr (std::is_same_v<C, tiny_config>) {
-            launch<C, tiny_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, tiny_kernel<T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else if constexpr (std::is_same_v<C, small_config>) {
-            launch<C, small_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, small_kernel<T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         } else {
-            launch<C, large_kernel<T, false, Q5, SUMMED>, T, false, Q5, SUMMED>(q, tiles, src0_base, expert_stride,
-                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst);
+            launch<C, large_kernel<T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>, T, false, Q5, SUMMED, IQ3XXS, RELU_SQR>(q, tiles, src0_base, expert_stride,
+                X, Y, blocks, ntiles, N, K, row_mapping, route_weights, n_ids, sum_dst,
+                relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
         }
     }
 }
@@ -1572,10 +1822,10 @@ static void launch_layout(sycl::queue & q, const tile_desc * tiles, const void *
 // The compact output buffer temporarily holds only the gate tile; the up pass applies
 // SiLU(gate) * up and overwrites it. This avoids materialising the full 2*FFN projection
 // and removes the separate GLU kernel. Accumulation stays F32, matching the F32 graph output.
-template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED> class swiglu_kernel;
-template <class C, typename T, bool REORDERED, bool Q5> class swiglu_device_offsets_kernel;
+template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED, bool IQ3XXS = false> class swiglu_kernel;
+template <class C, typename T, bool REORDERED, bool Q5, bool IQ3XXS = false> class swiglu_device_offsets_kernel;
 
-template <class C, class Name, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED>
+template <class C, class Name, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED, bool IQ3XXS = false>
 static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                                  const void * gate_base, size_t gate_expert_stride, int gate_blocks,
                                  const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
@@ -1641,7 +1891,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                 T * sa_base = sa_multi.get();
                 T * sb_base = sb_multi.get();
                 int current_bank = 0;
-                stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT>(
+                stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT, IQ3XXS>(
                     lid, rows, n0, K, 0, X, Xe, src_rows_ptr,
                     w_gate, gate_blocks, 0, sa_base, sb_base);
                 sycl::group_barrier(it.get_group());
@@ -1666,7 +1916,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         // while this subgroup decodes its share of the next activation/weight tile.
                         if (kk == 0 && k0 + KS < K) {
                             const int next_bank = 1 - current_bank;
-                            stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT>(
+                            stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT, IQ3XXS>(
                                 lid, rows, n0, K, k0 + KS, X, Xe,
                                 src_rows_ptr,
                                 w_gate, gate_blocks, 0,
@@ -1703,7 +1953,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         const int64_t flat = (int64_t) nr * K + k0;
                         const int64_t ibs = flat >> 8;
                         const int ib32 = (int) ((flat & 255) >> 5);
-                        decode8<T, REORDERED, Q5>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                        decode8<T, REORDERED, Q5, IQ3XXS>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
                     sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
@@ -1758,7 +2008,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                 T * sa_base = sa_multi.get();
                 T * sb_base = sb_multi.get();
                 int current_bank = 0;
-                stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT>(
+                stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT, IQ3XXS>(
                     lid, rows, n0, K, 0, X, Xe, src_rows_ptr,
                     w_up, up_blocks, up_row_offset, sa_base, sb_base);
                 sycl::group_barrier(it.get_group());
@@ -1779,7 +2029,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                                 mx::joint_matrix_mad(sg, acc[i][j], am[i], bm[j], acc[i][j]);
                         if (kk == 0 && k0 + KS < K) {
                             const int next_bank = 1 - current_bank;
-                            stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT>(
+                            stage_swiglu_k_tile<C, T, REORDERED, Q5, MAPPED_INPUT, IQ3XXS>(
                                 lid, rows, n0, K, k0 + KS, X, Xe,
                                 src_rows_ptr,
                                 w_up, up_blocks, up_row_offset,
@@ -1814,7 +2064,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
                         const int64_t flat = (int64_t) nr * K + k0;
                         const int64_t ibs = flat >> 8;
                         const int ib32 = (int) ((flat & 255) >> 5);
-                        decode8<T, REORDERED, Q5>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                        decode8<T, REORDERED, Q5, IQ3XXS>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
                     sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
@@ -1856,7 +2106,7 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
     });
 }
 
-template <class C, class Name, typename T, bool REORDERED, bool Q5>
+template <class C, class Name, typename T, bool REORDERED, bool Q5, bool IQ3XXS = false>
 static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                           const int32_t * expert_offsets_device, const int32_t * expert_tile_prefix_device,
                           int n_as, int tile_capacity,
@@ -1934,7 +2184,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         const int64_t flat = (int64_t) nr * K + k0;
                         const int64_t ibs = flat >> 8;
                         const int ib32 = (int) ((flat & 255) >> 5);
-                        decode8<T, REORDERED, Q5>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                        decode8<T, REORDERED, Q5, IQ3XXS>(w_gate, gate_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
                     sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
@@ -1997,7 +2247,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
                         const int64_t flat = (int64_t) nr * K + k0;
                         const int64_t ibs = flat >> 8;
                         const int ib32 = (int) ((flat & 255) >> 5);
-                        decode8<T, REORDERED, Q5>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
+                        decode8<T, REORDERED, Q5, IQ3XXS>(w_up, up_blocks, ibs, ib32, sub, pb + (size_t) r * LDB + 8 * sub);
                     }
                     sycl::group_barrier(it.get_group());
                     for (int kk = 0; kk < KS; kk += 16) {
@@ -2039,7 +2289,7 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
     });
 }
 
-template <class C, typename T, bool Q5>
+template <class C, typename T, bool Q5, bool IQ3XXS = false>
 static sycl::event launch_layout_swiglu_device_offsets(
         sycl::queue & q, const int32_t * expert_offsets_device, const int32_t * expert_tile_prefix_device,
         int n_as, int tile_capacity,
@@ -2048,12 +2298,12 @@ static sycl::event launch_layout_swiglu_device_offsets(
         const T * X, float * Y, int N, int K, bool reordered,
         const sycl::event & dependency, const sycl::event & tile_prefix_ready) {
     if (reordered) {
-        return launch_swiglu_device_offsets<C, swiglu_device_offsets_kernel<C, T, true, Q5>, T, true, Q5>(
+        return launch_swiglu_device_offsets<C, swiglu_device_offsets_kernel<C, T, true, Q5, IQ3XXS>, T, true, Q5, IQ3XXS>(
             q, expert_offsets_device, expert_tile_prefix_device, n_as, tile_capacity,
             gate_base, gate_expert_stride, gate_blocks,
             up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, N, K, dependency, tile_prefix_ready);
     }
-    return launch_swiglu_device_offsets<C, swiglu_device_offsets_kernel<C, T, false, Q5>, T, false, Q5>(
+    return launch_swiglu_device_offsets<C, swiglu_device_offsets_kernel<C, T, false, Q5, IQ3XXS>, T, false, Q5, IQ3XXS>(
         q, expert_offsets_device, expert_tile_prefix_device, n_as, tile_capacity,
         gate_base, gate_expert_stride, gate_blocks,
         up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, N, K, dependency, tile_prefix_ready);
@@ -2118,21 +2368,21 @@ static sycl::event build_swiglu_tile_prefixes(
     });
 }
 
-template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED>
+template <class C, typename T, bool REORDERED, bool Q5, bool MAPPED_INPUT, bool DOUBLE_BUFFERED, bool IQ3XXS = false>
 static sycl::event launch_swiglu_variant(
         sycl::queue & q, const tile_desc * tiles,
         const void * gate_base, size_t gate_expert_stride, int gate_blocks,
         const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
         const T * X, float * Y, int ntiles, int N, int K,
         const sycl::event * dependency, const mmid_row_mapping * row_mapping, int64_t src1_ne1) {
-    return launch_swiglu<C, swiglu_kernel<C, T, REORDERED, Q5, MAPPED_INPUT, DOUBLE_BUFFERED>,
-                         T, REORDERED, Q5, MAPPED_INPUT, DOUBLE_BUFFERED>(
+    return launch_swiglu<C, swiglu_kernel<C, T, REORDERED, Q5, MAPPED_INPUT, DOUBLE_BUFFERED, IQ3XXS>,
+                         T, REORDERED, Q5, MAPPED_INPUT, DOUBLE_BUFFERED, IQ3XXS>(
         q, tiles, gate_base, gate_expert_stride, gate_blocks,
         up_base, up_expert_stride, up_blocks, up_row_offset, X, Y, ntiles, N, K, dependency,
         row_mapping, src1_ne1);
 }
 
-template <class C, typename T, bool Q5, bool MAPPED_INPUT = false>
+template <class C, typename T, bool Q5, bool MAPPED_INPUT = false, bool IQ3XXS = false>
 static sycl::event launch_layout_swiglu(sycl::queue & q, const tile_desc * tiles,
                                         const void * gate_base, size_t gate_expert_stride, int gate_blocks,
                                         const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
@@ -2163,27 +2413,27 @@ static sycl::event launch_layout_swiglu(sycl::queue & q, const tile_desc * tiles
 
     if (reordered) {
         if (use_double_buffer) {
-            return launch_swiglu_variant<C, T, true, Q5, MAPPED_INPUT, true>(q, tiles,
+            return launch_swiglu_variant<C, T, true, Q5, MAPPED_INPUT, true, IQ3XXS>(q, tiles,
                 gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
                 X, Y, ntiles, N, K, dependency, row_mapping, src1_ne1);
         }
-        return launch_swiglu_variant<C, T, true, Q5, MAPPED_INPUT, false>(q, tiles,
+        return launch_swiglu_variant<C, T, true, Q5, MAPPED_INPUT, false, IQ3XXS>(q, tiles,
             gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
             X, Y, ntiles, N, K, dependency, row_mapping, src1_ne1);
     }
     if (use_double_buffer) {
-        return launch_swiglu_variant<C, T, false, Q5, MAPPED_INPUT, true>(q, tiles,
+        return launch_swiglu_variant<C, T, false, Q5, MAPPED_INPUT, true, IQ3XXS>(q, tiles,
             gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
             X, Y, ntiles, N, K, dependency, row_mapping, src1_ne1);
     }
-    return launch_swiglu_variant<C, T, false, Q5, MAPPED_INPUT, false>(q, tiles,
+    return launch_swiglu_variant<C, T, false, Q5, MAPPED_INPUT, false, IQ3XXS>(q, tiles,
         gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
         X, Y, ntiles, N, K, dependency, row_mapping, src1_ne1);
 }
 
 // Grouped runner for fused gate-up/SwiGLU. M is the compact FFN width; gate and up
 // may share one [gate; up] expert tensor or come from separate expert tensors.
-template <typename T>
+template <typename T, bool IQ3XXS = false>
 static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
                                const void * gate_base, size_t gate_expert_stride, int gate_blocks,
                                const void * up_base, size_t up_expert_stride, int up_blocks, int up_row_offset,
@@ -2282,7 +2532,34 @@ static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
         packed[i] = (T) src1[i];
     });
 
-    const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    if constexpr (IQ3XXS) {
+        if (n_small_tiles != 0) {
+            if (mapped_input) {
+                launch_layout_swiglu<small_config, T, false, true, true>(q, tiles_dev.get(),
+                    gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                    packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered,
+                    &activation_ready, row_mapping, src1_ne1);
+            } else {
+                launch_layout_swiglu<small_config, T, false, false, true>(q, tiles_dev.get(),
+                    gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                    packed, dst, (int) n_small_tiles, (int) M, (int) K, reordered, &activation_ready);
+            }
+        }
+        if (n_large_tiles != 0) {
+            const tile_desc * large_begin = tiles_dev.get() + n_small_tiles;
+            if (mapped_input) {
+                launch_layout_swiglu<large_config, T, false, true, true>(q, large_begin,
+                    gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                    packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered,
+                    &activation_ready, row_mapping, src1_ne1);
+            } else {
+                launch_layout_swiglu<large_config, T, false, false, true>(q, large_begin,
+                    gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
+                    packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &activation_ready);
+            }
+        }
+    } else {
+        const bool q5 = src0_type == GGML_TYPE_Q5_K;
     if (n_small_tiles != 0) {
         if (mapped_input) {
             if (q5) launch_layout_swiglu<small_config, T, true, true>(q, tiles_dev.get(),
@@ -2317,6 +2594,7 @@ static bool run_grouped_swiglu(ggml_type src0_type, bool reordered,
                 gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, up_row_offset,
                 packed, dst, (int) n_large_tiles, (int) M, (int) K, reordered, &activation_ready);
         }
+    }
     }
     // Validation callers may request completion before this function releases its
     // pool-backed packed-input and tile-descriptor buffers.
@@ -2478,7 +2756,7 @@ static bool fg_async_gemm_validation_enabled() {
 // reconstructed from the already-validated async packed activations so the two runs
 // receive bit-identical FP16/BF16 inputs. This isolates differences in async execution,
 // dependency handling, and descriptor delivery without relying on generated text.
-template <typename T>
+template <typename T, bool IQ3XXS = false>
 static bool validate_async_gemm_output_against_sync(
         ggml_type src0_type, bool reordered,
         const void * gate_base, size_t gate_expert_stride, int gate_blocks,
@@ -2531,7 +2809,7 @@ static bool validate_async_gemm_output_against_sync(
     }
     stream->memcpy(sync_input_device.get(), sync_input_host.data(), input_elements * sizeof(float)).wait();
 
-    if (!run_grouped_swiglu<T>(src0_type, reordered,
+    if (!run_grouped_swiglu<T, IQ3XXS>(src0_type, reordered,
             gate_base, gate_expert_stride, gate_blocks,
             up_base, up_expert_stride, up_blocks, 0,
             sync_input_device.get(), sync_output_device.get(), sync_offsets.data(), n_as,
@@ -2607,7 +2885,7 @@ static bool validate_async_gemm_output_against_sync(
 // supported shapes; GGML_SYCL_MOE_GLU_ASYNC_OFFSETS=0 selects the host scheduler.
 // Expert offsets, BM64/BM128 prefixes, activation staging, and output scratch remain
 // on device; the normal path performs no host expert-boundary readback or descriptor upload.
-template <typename T>
+template <typename T, bool IQ3XXS = false>
 static bool run_grouped_swiglu_device_offsets(
         ggml_type src0_type, bool reordered,
         const void * gate_base, size_t gate_expert_stride, int gate_blocks,
@@ -2680,45 +2958,74 @@ static bool run_grouped_swiglu_device_offsets(
                       small_capacity, small_bm, large_capacity, small_batch ? " [short-batch]" : "");
     }
 
-    const bool q5 = src0_type == GGML_TYPE_Q5_K;
-    const sycl::event small_done = small_batch
-        ? (q5
-            ? launch_layout_swiglu_device_offsets<tiny_config, T, true>(
+    const sycl::event small_done = [&]() {
+        if constexpr (IQ3XXS) {
+            if (small_batch) {
+                return launch_layout_swiglu_device_offsets<tiny_config, T, false, true>(
+                    q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                    gate_base, gate_expert_stride, gate_blocks,
+                    up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                    pack_event, tile_prefix_ready);
+            }
+            return launch_layout_swiglu_device_offsets<small_config, T, false, true>(
                 q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
                 gate_base, gate_expert_stride, gate_blocks,
                 up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-                pack_event, tile_prefix_ready)
-            : launch_layout_swiglu_device_offsets<tiny_config, T, false>(
-                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
-                gate_base, gate_expert_stride, gate_blocks,
-                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-                pack_event, tile_prefix_ready))
-        : (q5
-            ? launch_layout_swiglu_device_offsets<small_config, T, true>(
-                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
-                gate_base, gate_expert_stride, gate_blocks,
-                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-                pack_event, tile_prefix_ready)
-            : launch_layout_swiglu_device_offsets<small_config, T, false>(
-                q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
-                gate_base, gate_expert_stride, gate_blocks,
-                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-                pack_event, tile_prefix_ready));
+                pack_event, tile_prefix_ready);
+        } else {
+            const bool q5 = src0_type == GGML_TYPE_Q5_K;
+            if (small_batch) {
+                return q5
+                    ? launch_layout_swiglu_device_offsets<tiny_config, T, true>(
+                        q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                        gate_base, gate_expert_stride, gate_blocks,
+                        up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                        pack_event, tile_prefix_ready)
+                    : launch_layout_swiglu_device_offsets<tiny_config, T, false>(
+                        q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                        gate_base, gate_expert_stride, gate_blocks,
+                        up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                        pack_event, tile_prefix_ready);
+            }
+            return q5
+                ? launch_layout_swiglu_device_offsets<small_config, T, true>(
+                    q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                    gate_base, gate_expert_stride, gate_blocks,
+                    up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                    pack_event, tile_prefix_ready)
+                : launch_layout_swiglu_device_offsets<small_config, T, false>(
+                    q, offsets, scratch->small_tile_prefix, n_as, small_capacity,
+                    gate_base, gate_expert_stride, gate_blocks,
+                    up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                    pack_event, tile_prefix_ready);
+        }
+    }();
     if (small_batch) {
         // The short-batch prefix contains every expert tile, so the BM128 pass is absent.
         *gemm_done = small_done;
     } else {
-        const sycl::event large_done = q5
-            ? launch_layout_swiglu_device_offsets<large_config, T, true>(
-                q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
-                gate_base, gate_expert_stride, gate_blocks,
-                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-                pack_event, tile_prefix_ready)
-            : launch_layout_swiglu_device_offsets<large_config, T, false>(
-                q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
-                gate_base, gate_expert_stride, gate_blocks,
-                up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
-                pack_event, tile_prefix_ready);
+        const sycl::event large_done = [&]() {
+            if constexpr (IQ3XXS) {
+                return launch_layout_swiglu_device_offsets<large_config, T, false, true>(
+                    q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+                    gate_base, gate_expert_stride, gate_blocks,
+                    up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                    pack_event, tile_prefix_ready);
+            } else {
+                const bool q5 = src0_type == GGML_TYPE_Q5_K;
+                return q5
+                    ? launch_layout_swiglu_device_offsets<large_config, T, true>(
+                        q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+                        gate_base, gate_expert_stride, gate_blocks,
+                        up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                        pack_event, tile_prefix_ready)
+                    : launch_layout_swiglu_device_offsets<large_config, T, false>(
+                        q, offsets, scratch->large_tile_prefix, n_as, large_capacity,
+                        gate_base, gate_expert_stride, gate_blocks,
+                        up_base, up_expert_stride, up_blocks, 0, packed, dst, (int) M, (int) K, reordered,
+                        pack_event, tile_prefix_ready);
+            }
+        }();
         *gemm_done = q.submit([&](sycl::handler & h) {
             h.depends_on(small_done);
             h.depends_on(large_done);
@@ -2749,7 +3056,7 @@ static bool run_grouped_swiglu_device_offsets(
         }
         if (fg_async_gemm_validation_enabled()) {
             gemm_done->wait_and_throw();
-            if (!validate_async_gemm_output_against_sync<T>(
+            if (!validate_async_gemm_output_against_sync<T, IQ3XXS>(
                     src0_type, reordered,
                     gate_base, gate_expert_stride, gate_blocks,
                     up_base, up_expert_stride, up_blocks,
@@ -2762,14 +3069,16 @@ static bool run_grouped_swiglu_device_offsets(
     return true;
 }
 
-template <typename T, bool SUMMED>
+template <typename T, bool SUMMED, bool IQ3XXS = false, bool RELU_SQR = false>
 static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                         const float * src1, float * dst, const int64_t * expert_row_offsets,
                         int64_t n_as, int64_t M, int64_t K, int64_t valid_rows,
                         int blocks, ggml_sycl_pool & pool, dpct::queue_ptr stream,
                         const mmid_row_mapping * row_mapping, const float * route_weights,
                         int n_ids, int64_t n_tokens, float * sum_dst,
-                        bool small_batch_tiles = false) {
+                        bool small_batch_tiles = false, float relu_sqr_scale_in = 1.0f,
+                        float relu_sqr_scale_out = 1.0f, bool relu_sqr_has_clamp = false) {
+    static_assert(!RELU_SQR || (IQ3XXS && !SUMMED), "ReLU-squared epilogue is only valid for non-summed IQ3_XXS GEMM");
     const uint64_t elements64 = (uint64_t) valid_rows * (uint64_t) K;
     if (elements64 > SIZE_MAX / sizeof(T)) return false;
     const size_t elements = (size_t) elements64;
@@ -2853,33 +3162,62 @@ static bool run_grouped(ggml_type src0_type, bool reordered, const void * src0_b
     }
     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), tiles.size() * sizeof(tile_desc)).wait()));
 
-    const bool q5 = src0_type == GGML_TYPE_Q5_K;
+    if constexpr (IQ3XXS) {
+        if (n_tiny_tiles != 0) {
+            launch_layout<tiny_config, T, false, SUMMED, true, RELU_SQR>(q, tiles_dev.get(), src0_base, expert_stride,
+                packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
+                row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
+        }
+        if (n_small_tiles != 0) {
+            const tile_desc * small_begin = tiles_dev.get() + n_tiny_tiles;
+            launch_layout<small_config, T, false, SUMMED, true, RELU_SQR>(q, small_begin, src0_base, expert_stride,
+                packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
+                row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
+        }
+        if (n_large_tiles != 0) {
+            const tile_desc * large_begin = tiles_dev.get() + n_tiny_tiles + n_small_tiles;
+            launch_layout<large_config, T, false, SUMMED, true, RELU_SQR>(q, large_begin, src0_base, expert_stride,
+                packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
+                row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
+        }
+    } else {
+        const bool q5 = src0_type == GGML_TYPE_Q5_K;
     if (n_tiny_tiles != 0) {
         if (q5) launch_layout<tiny_config, T, true, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
         else    launch_layout<tiny_config, T, false, SUMMED>(q, tiles_dev.get(), src0_base, expert_stride,
             packed, dst, blocks, (int) n_tiny_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
     }
     if (n_small_tiles != 0) {
         const tile_desc * small_begin = tiles_dev.get() + n_tiny_tiles;
         if (q5) launch_layout<small_config, T, true, SUMMED>(q, small_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
         else    launch_layout<small_config, T, false, SUMMED>(q, small_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_small_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
     }
 
     if (n_large_tiles != 0) {
         const tile_desc * large_begin = tiles_dev.get() + n_tiny_tiles + n_small_tiles;
         if (q5) launch_layout<large_config, T, true, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
         else    launch_layout<large_config, T, false, SUMMED>(q, large_begin, src0_base, expert_stride,
             packed, dst, blocks, (int) n_large_tiles, (int) M, (int) K, reordered,
-            row_mapping, route_weights, n_ids, sum_dst);
+            row_mapping, route_weights, n_ids, sum_dst, relu_sqr_scale_in,
+            relu_sqr_scale_out, relu_sqr_has_clamp);
+    }
     }
     return true;
 }
@@ -2901,13 +3239,54 @@ static bool enabled() {
     }();
     return value;
 }
+static bool iq3_xxs_enabled() {
+    static const bool value = [] {
+        const char * e = std::getenv("GGML_SYCL_MOE_XMXG_IQ3_XXS");
+#if defined(GGML_SYCL_MOE_XMXG_IQ3_XXS_DEFAULT)
+        constexpr bool default_enabled = GGML_SYCL_MOE_XMXG_IQ3_XXS_DEFAULT != 0;
+#else
+        // Keep the new IQ3_XXS path opt-in until it has passed on-device
+        // numerical and performance validation. Existing kernels remain fallback.
+        constexpr bool default_enabled = false;
+#endif
+        const bool enabled = e == nullptr ? default_enabled : std::atoi(e) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_XMXG_IQ3_XXS: %d (%s)\n",
+                      enabled ? 1 : 0, e == nullptr ? "build default" : "environment override");
+        return enabled;
+    }();
+    return value;
+}
+
+static bool enabled(ggml_type type) {
+    return type == GGML_TYPE_IQ3_XXS ? iq3_xxs_enabled() : enabled();
+}
+    static size_t moe_block_bytes(ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_Q4_K:    return sizeof(block_q4_K);
+            case GGML_TYPE_Q5_K:    return sizeof(block_q5_K);
+            case GGML_TYPE_IQ3_XXS: return sizeof(block_iq3_xxs);
+            default:                return 0;
+        }
+    }
+
+    static const char * moe_type_name(ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_Q4_K:    return "Q4_K";
+            case GGML_TYPE_Q5_K:    return "Q5_K";
+            case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
+            default:                return "unknown";
+        }
+    }
 } // namespace fg_xmxg
 
 bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const void * src0_base,
                                      size_t expert_stride, const float * src1, int32_t src1_prec, float * dst,
                                      const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K,
-                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                     bool relu_sqr, float relu_sqr_scale_in,
+                                     float relu_sqr_scale_out, bool relu_sqr_has_clamp) {
+    if (!fg_xmxg::enabled(src0_type) ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K && src0_type != GGML_TYPE_IQ3_XXS) ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
         return false;
@@ -2925,7 +3304,7 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const v
     const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
     if (combo != 4 && combo != 7) return false;
 
-    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
+    const size_t block_bytes = fg_xmxg::moe_block_bytes(src0_type);
     if (expert_stride % block_bytes != 0 || expert_stride / block_bytes > INT32_MAX) return false;
     const int blocks = (int) (expert_stride / block_bytes);
     const uint64_t expected_blocks = (uint64_t) M * (uint64_t) (K / QK_K);
@@ -2940,6 +3319,33 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const v
     const int64_t valid_rows = expert_row_offsets[n_as];
     if (n_active == 0 || valid_rows <= n_active * 64 || valid_rows > total_rows) return false;
 
+    if (relu_sqr && src0_type != GGML_TYPE_IQ3_XXS) return false;
+    if (src0_type == GGML_TYPE_IQ3_XXS) {
+        // IQ3_XXS uses its dedicated packed-A decoder in the grouped XMX kernel.
+        // Keep it behind the type-specific opt-in above; Q4_K/Q5_K retain their existing path.
+        if (relu_sqr) {
+            if (combo == 4) {
+                return fg_xmxg::run_grouped<sycl::half, false, true, true>(src0_type, reordered, src0_base, expert_stride,
+                    src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                    nullptr, nullptr, 0, 0, nullptr, false, relu_sqr_scale_in,
+                    relu_sqr_scale_out, relu_sqr_has_clamp);
+            }
+            using bf16 = sycl::ext::oneapi::bfloat16;
+            return fg_xmxg::run_grouped<bf16, false, true, true>(src0_type, reordered, src0_base, expert_stride,
+                src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                nullptr, nullptr, 0, 0, nullptr, false, relu_sqr_scale_in,
+                relu_sqr_scale_out, relu_sqr_has_clamp);
+        }
+        if (combo == 4) {
+            return fg_xmxg::run_grouped<sycl::half, false, true>(src0_type, reordered, src0_base, expert_stride,
+                src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                nullptr, nullptr, 0, 0, nullptr);
+        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        return fg_xmxg::run_grouped<bf16, false, true>(src0_type, reordered, src0_base, expert_stride,
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+            nullptr, nullptr, 0, 0, nullptr);
+    }
     if (combo == 4) {
         return fg_xmxg::run_grouped<sycl::half, false>(src0_type, reordered, src0_base, expert_stride,
                                                 src1, dst, expert_row_offsets, n_as, M, K,
@@ -2960,11 +3366,12 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
                                              int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
                                              ggml_sycl_pool & pool, dpct::queue_ptr stream,
                                              const mmid_row_mapping * row_mapping, int64_t src1_ne1, int64_t src1_ne2) {
-    if (!fg_xmxg::enabled()) {
-        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: grouped XMXG feature is disabled\n");
+    if (!fg_xmxg::enabled(src0_type)) {
+        if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: grouped XMXG feature/type is disabled\n");
         return false;
     }
-    if (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) {
+    if (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K &&
+        src0_type != GGML_TYPE_IQ3_XXS) {
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: unsupported weight type\n");
         return false;
     }
@@ -2999,8 +3406,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
         return false;
     }
 
-    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
-    if (expert_stride % block_bytes != 0 || expert_stride / block_bytes > INT32_MAX) {
+    const size_t block_bytes = fg_xmxg::moe_block_bytes(src0_type);
+    if (block_bytes == 0 || expert_stride % block_bytes != 0 || expert_stride / block_bytes > INT32_MAX) {
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] reject: expert stride is not quant-block aligned\n");
         return false;
     }
@@ -3041,11 +3448,24 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
     // Do not reject the boundary case using the old strict >64 rows/expert guard.
     if (g_ggml_sycl_debug) {
         GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] accepted: type=%s combo=%s M=%lld K=%lld experts=%lld rows=%lld avg_rows=%.2f subgroup=8\n",
-                      src0_type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", fg_combo_name(combo).c_str(),
+                      fg_xmxg::moe_type_name(src0_type), fg_combo_name(combo).c_str(),
                       (long long) M, (long long) K, (long long) n_active, (long long) valid_rows,
                       (double) valid_rows / (double) n_active);
     }
 
+    if (src0_type == GGML_TYPE_IQ3_XXS) {
+        if (combo == 4) {
+            return fg_xmxg::run_grouped_swiglu<sycl::half, true>(src0_type, reordered,
+                src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
+                src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+                row_mapping, src1_ne1, src1_ne2);
+        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        return fg_xmxg::run_grouped_swiglu<bf16, true>(src0_type, reordered,
+            src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+            row_mapping, src1_ne1, src1_ne2);
+    }
     if (combo == 4) {
         return fg_xmxg::run_grouped_swiglu<sycl::half>(src0_type, reordered,
             src0_base, expert_stride, blocks, src0_base, expert_stride, blocks, (int) M,
@@ -3071,7 +3491,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K, int64_t total_rows,
         ggml_sycl_pool & pool, dpct::queue_ptr stream,
         const mmid_row_mapping * row_mapping, int64_t src1_ne1, int64_t src1_ne2) {
-    if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+    if (!fg_xmxg::enabled(src0_type) ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K && src0_type != GGML_TYPE_IQ3_XXS) ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: feature/type/precision disabled\n");
@@ -3094,8 +3515,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: unsupported XMX combo=%d\n", combo);
         return false;
     }
-    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
-    if (gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
+    const size_t block_bytes = fg_xmxg::moe_block_bytes(src0_type);
+    if (block_bytes == 0 || gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
         gate_expert_stride / block_bytes > INT32_MAX || up_expert_stride / block_bytes > INT32_MAX) {
         if (g_ggml_sycl_debug) GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate reject: expert stride is not quant-block aligned\n");
         return false;
@@ -3120,8 +3541,21 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
     if (n_active == 0 || valid_rows <= 0 || valid_rows > total_rows) return false;
     if (g_ggml_sycl_debug) {
         GGML_LOG_INFO("[SYCL][MOE-GLU][XMXG] separate accepted: type=%s combo=%s M=%lld K=%lld experts=%lld rows=%lld\n",
-                      src0_type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", fg_combo_name(combo).c_str(),
+                      fg_xmxg::moe_type_name(src0_type), fg_combo_name(combo).c_str(),
                       (long long) M, (long long) K, (long long) n_active, (long long) valid_rows);
+    }
+    if (src0_type == GGML_TYPE_IQ3_XXS) {
+        if (combo == 4) {
+            return fg_xmxg::run_grouped_swiglu<sycl::half, true>(src0_type, reordered,
+                gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+                src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+                row_mapping, src1_ne1, src1_ne2);
+        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        return fg_xmxg::run_grouped_swiglu<bf16, true>(src0_type, reordered,
+            gate_base, gate_expert_stride, gate_blocks, up_base, up_expert_stride, up_blocks, 0,
+            src1, dst, expert_row_offsets, n_as, M, K, valid_rows, pool, stream, false,
+            row_mapping, src1_ne1, src1_ne2);
     }
     if (combo == 4) {
         return fg_xmxg::run_grouped_swiglu<sycl::half>(src0_type, reordered,
@@ -3142,8 +3576,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
 // would make the operator fall back to the host-scheduled grouped GEMM path.
 bool ggml_sycl_xmxg_q4k_q5k_swiglu_separate_device_offsets_available(
         ggml_type src0_type, int32_t src1_prec, dpct::queue_ptr stream) {
-    if (!stream || !fg_xmxg::enabled() ||
-        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+    if (!stream || !fg_xmxg::enabled(src0_type) ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K && src0_type != GGML_TYPE_IQ3_XXS) ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
         return false;
@@ -3184,8 +3618,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
 #else
     const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
 
-    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
-    if (gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
+    const size_t block_bytes = fg_xmxg::moe_block_bytes(src0_type);
+    if (block_bytes == 0 || gate_expert_stride % block_bytes != 0 || up_expert_stride % block_bytes != 0 ||
         gate_expert_stride / block_bytes > INT32_MAX || up_expert_stride / block_bytes > INT32_MAX) {
         return false;
     }
@@ -3194,6 +3628,21 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
     const uint64_t expected_blocks = (uint64_t) M * (uint64_t) (K / QK_K);
     if ((uint64_t) gate_blocks != expected_blocks || (uint64_t) up_blocks != expected_blocks) return false;
 
+    if (src0_type == GGML_TYPE_IQ3_XXS) {
+        if (combo == 4) {
+            return fg_xmxg::run_grouped_swiglu_device_offsets<sycl::half, true>(
+                src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
+                up_base, up_expert_stride, up_blocks, src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
+                row_mapping, dst, expert_offsets_device,
+                (int) n_as, M, K, total_rows, route_ready, gemm_done, scratch, pool, stream);
+        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        return fg_xmxg::run_grouped_swiglu_device_offsets<bf16, true>(
+            src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
+            up_base, up_expert_stride, up_blocks, src1_original, src1_nb1, src1_nb2, src1_ne1, src1_ne2,
+            row_mapping, dst, expert_offsets_device,
+            (int) n_as, M, K, total_rows, route_ready, gemm_done, scratch, pool, stream);
+    }
     if (combo == 4) {
         return fg_xmxg::run_grouped_swiglu_device_offsets<sycl::half>(
             src0_type, reordered, gate_base, gate_expert_stride, gate_blocks,
@@ -3218,7 +3667,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_sum(ggml_type src0_type, bool reordered, con
                                          int64_t total_rows, const mmid_row_mapping * row_mapping,
                                          const float * route_weights, int n_ids, int64_t n_tokens,
                                          float * sum_dst, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (!fg_xmxg::enabled() || (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K) ||
+    if (!fg_xmxg::enabled(src0_type) ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q5_K && src0_type != GGML_TYPE_IQ3_XXS) ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type)) {
         return false;
@@ -3237,8 +3687,8 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_sum(ggml_type src0_type, bool reordered, con
     const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
     if (combo != 4 && combo != 7) return false;
 
-    const size_t block_bytes = src0_type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) : sizeof(block_q5_K);
-    if (expert_stride % block_bytes != 0 || expert_stride / block_bytes > INT32_MAX) return false;
+    const size_t block_bytes = fg_xmxg::moe_block_bytes(src0_type);
+    if (block_bytes == 0 || expert_stride % block_bytes != 0 || expert_stride / block_bytes > INT32_MAX) return false;
     const int blocks = (int) (expert_stride / block_bytes);
     const uint64_t expected_blocks = (uint64_t) M * (uint64_t) (K / QK_K);
     if ((uint64_t) blocks != expected_blocks || expert_row_offsets[0] != 0) return false;
@@ -3257,6 +3707,17 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_sum(ggml_type src0_type, bool reordered, con
     if (small_batch && g_ggml_sycl_debug) {
         GGML_LOG_INFO("[SYCL][MOE-DOWN][XMXG] short-batch BM8 scheduler enabled: tokens=%lld routed_rows=%lld active_experts=%lld\n",
                       (long long) n_tokens, (long long) valid_rows, (long long) n_active);
+    }
+    if (src0_type == GGML_TYPE_IQ3_XXS) {
+        if (combo == 4) {
+            return fg_xmxg::run_grouped<sycl::half, true, true>(src0_type, reordered, src0_base, expert_stride,
+                src1, nullptr, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+                row_mapping, route_weights, n_ids, n_tokens, sum_dst, small_batch);
+        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
+        return fg_xmxg::run_grouped<bf16, true, true>(src0_type, reordered, src0_base, expert_stride,
+            src1, nullptr, expert_row_offsets, n_as, M, K, valid_rows, blocks, pool, stream,
+            row_mapping, route_weights, n_ids, n_tokens, sum_dst, small_batch);
     }
     if (combo == 4) {
         return fg_xmxg::run_grouped<sycl::half, true>(src0_type, reordered, src0_base, expert_stride,

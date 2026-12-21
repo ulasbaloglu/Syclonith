@@ -16075,6 +16075,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GATED_DELTA_NET:
             {
+                // The Vulkan shader still implements only the six-input GDN op.
+                // Replay nodes must fall back to a backend with replay support.
+                if (op->src[6] != nullptr || op->src[7] != nullptr) {
+                    return false;
+                }
                 const uint32_t S_v = op->src[2]->ne[0];
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                     return false;

@@ -33,7 +33,16 @@ void gated_delta_net_sycl(const float *     q,
                           const sycl::uint3 rq3_magic,
                           float             scale,
                           int64_t           state_slot_stride,
-                          int               K) {
+                          int               K,
+                          float *          replay_stash,
+                          int              replay_n_prefix,
+                          int              replay_read_half,
+                          bool             replay_defer,
+                          int64_t          stash_row,
+                          int64_t          stash_w,
+                          int64_t          key_dim,
+                          int64_t          n_k_heads,
+                          int64_t          gate_dim) {
     auto           item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const uint32_t h_idx    = item_ct1.get_group(2);
     const uint32_t sequence = item_ct1.get_group(1);
@@ -67,6 +76,70 @@ void gated_delta_net_sycl(const float *     q,
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
+    const bool replay = replay_stash != nullptr;
+    const int n_prefix = replay ? replay_n_prefix : 0;
+    const int read_half = replay ? replay_read_half : 0;
+    const bool defer = replay && replay_defer;
+    const float * stash_rd = replay ? replay_stash + (int64_t) read_half * stash_w * stash_row : nullptr;
+    float * stash_wr = replay ? replay_stash + (int64_t) (1 - read_half) * stash_w * stash_row : nullptr;
+    const int64_t stash_off_v = key_dim * n_k_heads;
+    const int64_t stash_off_g = stash_off_v + S_v * H;
+    const int64_t stash_off_b = stash_off_g + gate_dim * H;
+
+    // Replay the inputs retained by earlier graph calls before evaluating the new update(s).
+    // This makes rollback operate on logical token boundaries even when a model expands one
+    // token into multiple GDN state updates (NemoChonk uses three).
+    if (replay) {
+        for (int p = 0; p < n_prefix; ++p) {
+            const float * row = stash_rd + (int64_t) p * stash_row;
+            const float * k_prev = row + (int64_t) (h_idx % n_k_heads) * key_dim;
+            const float * v_prev = row + stash_off_v + (int64_t) h_idx * S_v;
+            const float * g_prev = row + stash_off_g + (int64_t) h_idx * gate_dim;
+            const float beta_prev = row[stash_off_b + h_idx];
+
+            if constexpr (!KDA) {
+                const float decay = sycl::native::exp(g_prev[0]);
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * warp_size + lane;
+                    kv_shard += s_shard[r] * k_prev[i];
+                }
+                const float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+                const float delta_col = (v_prev[col] - decay * kv_col) * beta_prev;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * warp_size + lane;
+                    s_shard[r] = decay * s_shard[r] + k_prev[i] * delta_col;
+                }
+            } else {
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * warp_size + lane;
+                    kv_shard += sycl::native::exp(g_prev[i]) * s_shard[r] * k_prev[i];
+                }
+                const float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+                const float delta_col = (v_prev[col] - kv_col) * beta_prev;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * warp_size + lane;
+                    s_shard[r] = sycl::native::exp(g_prev[i]) * s_shard[r] + k_prev[i] * delta_col;
+                }
+            }
+        }
+
+        // A deferred call commits the replayed prefix but keeps the current inputs in the
+        // alternate stash half. The current output is still evaluated against the updated state.
+        if (defer) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * warp_size + lane;
+                state[col * S_v + i] = s_shard[r];
+            }
+        }
+    }
+
     for (int t = 0; t < n_tokens; t++) {
         const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
@@ -77,6 +150,31 @@ void gated_delta_net_sycl(const float *     q,
         const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
 
         const float beta_val = *beta_t;
+
+        if (replay && defer) {
+            float * row = stash_wr + (int64_t) t * stash_row;
+            // Each K head is written once; the V/G/beta payload is distributed over columns.
+            if (col == 0 && h_idx < n_k_heads) {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * warp_size + lane;
+                    if (i < key_dim) {
+                        row[(int64_t) h_idx * key_dim + i] = k_t[i];
+                    }
+                }
+            }
+            if (lane == 0) {
+                row[stash_off_v + (int64_t) h_idx * S_v + col] = v_t[col];
+                if constexpr (KDA) {
+                    row[stash_off_g + (int64_t) h_idx * gate_dim + col] = g_t[col];
+                } else if (col == 0) {
+                    row[stash_off_g + (int64_t) h_idx * gate_dim] = g_t[0];
+                }
+                if (col == 0) {
+                    row[stash_off_b + h_idx] = beta_val;
+                }
+            }
+        }
 
         if constexpr (!KDA) {
             const float g_val = sycl::native::exp(*g_t);
@@ -157,10 +255,12 @@ void gated_delta_net_sycl(const float *     q,
     }
 
     if constexpr (!keep_rs_t) {
+        if (!replay || !defer) {
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i          = r * warp_size + lane;
-            state[col * S_v + i] = s_shard[r];
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i          = r * warp_size + lane;
+                state[col * S_v + i] = s_shard[r];
+            }
         }
     }
 }
@@ -369,6 +469,15 @@ static void launch_gated_delta_net(const float *   q_d,
                                    float           scale,
                                    int64_t         state_slot_stride,
                                    int             K,
+                                   float *         replay_stash,
+                                   int             replay_n_prefix,
+                                   int             replay_read_half,
+                                   bool            replay_defer,
+                                   int64_t         stash_row,
+                                   int64_t         stash_w,
+                                   int64_t         key_dim,
+                                   int64_t         n_k_heads,
+                                   int64_t         gate_dim,
                                    dpct::queue_ptr stream) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_sycl_info().devices[ggml_sycl_get_device()].warp_size;
@@ -388,7 +497,7 @@ static void launch_gated_delta_net(const float *   q_d,
                                      [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                                          gated_delta_net_sycl<sv, KDA, keep_rs_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
                                                                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2,
-                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim);
                                      });
             }
             break;
@@ -399,7 +508,7 @@ static void launch_gated_delta_net(const float *   q_d,
                                      [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                                          gated_delta_net_sycl<sv, KDA, keep_rs_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
                                                                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2,
-                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+                                                                       sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim);
                                      });
             }
             break;
@@ -410,7 +519,7 @@ static void launch_gated_delta_net(const float *   q_d,
                                         [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                                             gated_delta_net_sycl<sv, KDA, keep_rs_t>(
                                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2,
-                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim);
                                         });
             }
             break;
@@ -422,7 +531,7 @@ static void launch_gated_delta_net(const float *   q_d,
                                         [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                                             gated_delta_net_sycl<sv, KDA, keep_rs_t>(
                                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2,
-                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
+                                                sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim);
                                         });
             }
             break;
@@ -441,6 +550,8 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
+    ggml_tensor * src_stash = dst->src[6];
+    ggml_tensor * src_ctl   = dst->src[7];
 
     GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
     GGML_TENSOR_LOCALS(size_t , nbq, src_q, nb);
@@ -498,6 +609,33 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int K = ggml_get_op_params_i32(dst, 0);
     const bool keep_rs = K > 1;
+    const bool replay = src_stash != nullptr;
+    GGML_ASSERT((src_ctl != nullptr) == replay);
+    float * replay_stash = replay ? (float *) src_stash->data : nullptr;
+    // gdn_ctl is a host input tensor; read it here and pass scalar kernel arguments
+    // instead of requiring the SYCL device to dereference a host pointer.
+    const int32_t * replay_ctl = replay ? (const int32_t *) src_ctl->data : nullptr;
+    const int replay_n_prefix = replay ? replay_ctl[0] : 0;
+    const int replay_read_half = replay ? replay_ctl[1] : 0;
+    const bool replay_defer = replay && replay_ctl[2] != 0;
+    const int64_t stash_row = replay ? src_stash->ne[0] : 0;
+    const int64_t stash_w = replay ? src_stash->ne[1] / 2 : 0;
+    const int64_t key_dim = nek0;
+    const int64_t n_k_heads = nek1;
+    const int64_t gate_dim = src_g->ne[0];
+    if (replay) {
+        GGML_ASSERT(K == 1 && n_seqs == 1);
+        GGML_ASSERT(src_stash->type == GGML_TYPE_F32 && ggml_is_contiguous(src_stash));
+        GGML_ASSERT(src_ctl != nullptr && src_ctl->type == GGML_TYPE_I32 &&
+                    ggml_nelements(src_ctl) == 3 && ggml_is_contiguous(src_ctl));
+        GGML_ASSERT(src_stash->ne[1] % 2 == 0 && stash_w > 0);
+        GGML_ASSERT(n_k_heads > 0);
+        GGML_ASSERT(stash_row == key_dim * n_k_heads + S_v * H + gate_dim * H + H);
+        GGML_ASSERT(key_dim == S_v);
+        GGML_ASSERT(replay_n_prefix >= 0 && replay_n_prefix <= stash_w);
+        GGML_ASSERT(replay_read_half == 0 || replay_read_half == 1);
+        GGML_ASSERT(!replay_defer || n_tokens <= stash_w);
+    }
     const sycl::uint3 rq3_magic = init_fastdiv_values(rq3);
 
     // recurrent state -> dst tail (after attention scores), or the cache when fusing
@@ -515,7 +653,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     const bool sg16_shape_supported = !kda && S_v == 128 && n_tokens >= 2 &&
                                       K >= 1 && neqk1 > 0 && H % neqk1 == 0 &&
                                       (K == 1 || state_slot_stride >= state_slot_min_stride);
-    if (ggml_sycl_gdn_sg16_prefill_requested() && sg16_shape_supported) {
+    if (!replay && ggml_sycl_gdn_sg16_prefill_requested() && sg16_shape_supported) {
         dpct::queue_ptr gdn_stream = ctx.stream();
         if (ggml_sycl_gdn_sg16_device(gdn_stream)) {
             GGML_SYCL_DEBUG("[SYCL] GDN SG16 prefill: Q/K double-buffered, 16-column workgroups (S=%lld, H_v=%lld, H_k=%lld, K=%d, T=%lld, seq=%lld)\n",
@@ -537,21 +675,21 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
         if (keep_rs) {
             launch_gated_delta_net<true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim, stream);
         } else {
             launch_gated_delta_net<true, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim, stream);
         }
     } else {
         if (keep_rs) {
             launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim, stream);
         } else {
             launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, replay_stash, replay_n_prefix, replay_read_half, replay_defer, stash_row, stash_w, key_dim, n_k_heads, gate_dim, stream);
         }
     }
 }
@@ -561,12 +699,12 @@ void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor *
 }
 
 void ggml_sycl_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/8);
     ggml_sycl_op_gated_delta_net(ctx, dst);
 }
 
 void ggml_sycl_op_gated_delta_net_fused_cache(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                               ggml_sycl_gated_delta_net_fused_cache cache) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/8);
     ggml_sycl_op_gated_delta_net_impl(ctx, dst, &cache);
 }

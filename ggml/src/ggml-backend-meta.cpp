@@ -153,6 +153,11 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    // The meta split handler has no replay-aware partitioning for GDN stash/control tensors.
+    // Keep replay nodes on a single backend until those inputs can be mirrored safely.
+    if (op->op == GGML_OP_GATED_DELTA_NET && (op->src[6] != nullptr || op->src[7] != nullptr)) {
+        return false;
+    }
     if (ggml_flash_attn_ext_has_indexed_bias(op)) {
         return false;
     }

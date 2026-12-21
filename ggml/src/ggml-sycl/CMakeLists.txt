@@ -295,15 +295,18 @@ if (GGML_SYCL_DEVICE_ARCH)
     message(STATUS "GGML_SYCL_DEVICE_ARCH: XMX dequant-GEMM sub-group size ${_ggml_sycl_xmx_sg} (0 = off)")
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_XMX_AOT_SG=${_ggml_sycl_xmx_sg})
 
-    # The engine-derived large-row Q4_K/Q5_K grouped XMX kernel showed a
-    # positive result in initial ARL-H subgroup-8 measurements. Enable it by
-    # default only for that exact AOT target; other compatible subgroup-8
-    # targets can opt in after validation. GGML_SYCL_MOE_XMXG_Q4K_Q5K=0 disables it.
+    # The engine-derived grouped XMX kernels use the same ARL-H subgroup-8 DPAS
+    # backend. Q4_K/Q5_K retain their established default; IQ3_XXS remains opt-in
+    # through GGML_SYCL_MOE_XMXG_IQ3_XXS=1 until its Arc path is validated.
     if (_ggml_sycl_archs STREQUAL "arl-h" AND _ggml_sycl_xmx_sg EQUAL 8)
         target_compile_definitions(ggml-sycl PRIVATE
             GGML_SYCL_MOE_XMXG_Q4K_Q5K_DEFAULT=1
             GGML_SYCL_MOE_GLU_FUSED_DEFAULT=1
         )
-        message(STATUS "GGML_SYCL_DEVICE_ARCH=arl-h: Q4_K/Q5_K grouped XMX MoE and gate-up SwiGLU fusion enabled by default")
+        # IQ3_XXS fused XMX MoE kernels remain opt-in until validated on-device.
+        # Set GGML_SYCL_MOE_XMXG_IQ3_XXS=1 to enable IQ3_XXS grouped XMX GEMM
+        # and weighted down-sum. The exact F32 ReLU-squared epilogue follows that
+        # opt-in by default; GGML_SYCL_MOE_RELU_SQR_FUSED overrides it independently.
+        message(STATUS "GGML_SYCL_DEVICE_ARCH=arl-h: grouped Q4_K/Q5_K XMX MoE enabled by default; IQ3_XXS MoE fusions are opt-in")
     endif()
 endif()

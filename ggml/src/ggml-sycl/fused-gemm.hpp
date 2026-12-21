@@ -81,9 +81,9 @@ bool ggml_sycl_bf16_dpas_8x8x16_supported(dpct::queue_ptr stream);
 // (op_params[3], [TAG_GGML_PREC]); the accumulator is f32, which meets any request.
 // q8_0 and the k-quants are not handled here, only in the grouped path below.
 // Returns false when the case is not handled (type, device, precision, or shape).
-bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
-                                  int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
-                                  ggml_sycl_pool & pool, dpct::queue_ptr stream);
+bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                                  ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N,
+                                  int64_t K, int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
 // One launch for every expert of a MUL_MAT_ID: rows of src1/dst are grouped by expert, expert e
 // owns rows [expert_row_offsets[e], expert_row_offsets[e+1]) and reads its weights at
@@ -94,12 +94,15 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
 // Large-row Q4_K/Q5_K MoE XMX kernel adapted from the engine's grouped expert XMX implementation.
 // Default enabled for the ARL-H AOT build; override with GGML_SYCL_MOE_XMXG_Q4K_Q5K=0.
 // Other compatible subgroup-8 builds remain opt-in via GGML_SYCL_MOE_XMXG_Q4K_Q5K=1.
-// Raw and reorder_qw() SoA weight layouts are supported.
+// Raw and reorder_qw() SoA weight layouts are supported. The optional IQ3_XXS ReLU-squared
+// epilogue applies the NemoChonk activation to the F32 XMX accumulator before global output.
 bool ggml_sycl_grouped_xmxg_q4k_q5k(ggml_type src0_type, bool reordered, const void * src0_base,
                                      size_t expert_stride, const float * src1, int32_t src1_prec, float * dst,
                                      const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K,
-                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream);
-// Fused merged gate-up projection + SwiGLU. M is half the source weight's output rows;
+                                     int64_t total_rows, ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                     bool relu_sqr = false, float relu_sqr_scale_in = 1.0f,
+                                     float relu_sqr_scale_out = 1.0f, bool relu_sqr_has_clamp = false);
+// Fused merged gate-up projection + SwiGLU for Q4_K, Q5_K, and IQ3_XXS. M is half the source weight's output rows;
 // the source stores [M gate rows][M up rows], and dst is [valid routed rows, M].
 bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, const void * src0_base,
                                              size_t expert_stride, const float * src1, int32_t src1_prec,
@@ -108,7 +111,7 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu(ggml_type src0_type, bool reordered, 
                                              ggml_sycl_pool & pool, dpct::queue_ptr stream,
                                              const mmid_row_mapping * row_mapping = nullptr,
                                              int64_t src1_ne1 = 0, int64_t src1_ne2 = 0);
-// Fused gate-up/SwiGLU for two separate expert tensors sharing activation and expert IDs.
+// Fused gate-up/SwiGLU for separate Q4_K, Q5_K, or IQ3_XXS expert tensors sharing activation and expert IDs.
 bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
         ggml_type src0_type, bool reordered,
         const void * gate_base, size_t gate_expert_stride,
@@ -123,7 +126,7 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate(
 // never captures a fused node that would fall back to the host scheduler.
 bool ggml_sycl_xmxg_q4k_q5k_swiglu_separate_device_offsets_available(
         ggml_type src0_type, int32_t src1_prec, dpct::queue_ptr stream);
-// Prefill path that keeps expert offsets and tile prefixes on device.
+// Prefill path for Q4_K, Q5_K, and IQ3_XXS that keeps expert offsets and tile prefixes on device.
 // Enabled by default for supported shapes; GGML_SYCL_MOE_GLU_ASYNC_OFFSETS=0
 // selects the host scheduler. Bounded tile grids resolve expert/row tiles from
 // device prefix arrays without host readback or descriptor uploads.
@@ -137,7 +140,7 @@ bool ggml_sycl_grouped_xmxg_q4k_q5k_swiglu_separate_device_offsets(
         const sycl::event & route_ready, sycl::event * gemm_done,
         const ggml_sycl_moe_scratch_view * scratch,
         ggml_sycl_pool & pool, dpct::queue_ptr stream);
-// Fused weighted down projection. row_mapping maps compact expert-sorted rows back to
+// Fused Q4_K/Q5_K/IQ3_XXS weighted down projection. row_mapping maps compact expert-sorted rows back to
 // (slot, token); route_weights is [n_tokens, n_ids], and sum_dst is [M, n_tokens].
 bool ggml_sycl_grouped_xmxg_q4k_q5k_sum(ggml_type src0_type, bool reordered, const void * src0_base,
                                           size_t expert_stride, const float * src1, int32_t src1_prec,

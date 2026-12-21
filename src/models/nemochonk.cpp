@@ -2,6 +2,8 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -364,6 +366,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     return build_top_k_mask(mask, indices, il);
 }
 
+static bool nemochonk_fused_top_k_mask_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_NEMOCHONK_FUSED_TOP_K_MASK");
+        // Enabled by default; set to 0 to use the original fill/set_rows/add graph.
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_top_k_mask(
         ggml_tensor * kq_mask,
         ggml_tensor * top_k,
@@ -371,6 +382,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_top_k_mask(
     GGML_ASSERT(kq_mask);
     GGML_ASSERT(top_k);
 
+    if (nemochonk_fused_top_k_mask_enabled()) {
+        // Exact TOP_K_MASK op: -inf for unselected keys and original mask values
+        // for selected keys. The SYCL backend performs this in one kernel.
+        ggml_tensor * result = ggml_top_k_mask(ctx0, kq_mask, top_k, nullptr, nullptr, nullptr);
+        cb(result, "indexer_top_k_mask", il);
+        return result;
+    }
+
+    // Reference graph retained for A/B benchmarking and emergency rollback.
     ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
     kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
             kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
@@ -429,7 +449,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    // Deferred GDN replay keeps only the committed S row; the usual recurrent
+    // copy index selects the R/P rollback plane and must not be applied to S.
+    auto * state_rows = inp->gdn_ctl ?
+        build_rs(states, inp->s_copy_s_main, inp->s_copy_s_extra, hparams.n_embd_s(), s,
+                 inp->mctx->get_n_rs(), inp->mctx->get_head(), inp->mctx->get_size(), inp->mctx->get_rs_z()) :
+        build_rs(inp, states, hparams.n_embd_s(), s);
+    auto * state = ggml_reshape_4d(ctx0, state_rows, d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),

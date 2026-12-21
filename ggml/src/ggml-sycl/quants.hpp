@@ -18,6 +18,7 @@
 
 #include "ggml-common.h"
 #include "ggml.h"
+#include "layout.hpp"
 
 namespace ggml_sycl_reordered {
 
@@ -224,6 +225,42 @@ template <> struct block_q_t<GGML_TYPE_IQ3_S> {
 
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }
 };
+
+// Reordered IQ2 blocks use the field streams described by layout.hpp. The generic
+// descriptor keeps the load offsets consistent with the exact SoA layout produced
+// by reorder_qw_layout() and consumed by the IQ2 DP4A dot products.
+template <typename block_t, int F0, int F1, int F2 = F0, int F3 = F0> struct block_q_layout {
+    using L = ggml_sycl_layout<block_t>;
+
+    struct traits {
+        static constexpr uint32_t qk       = QK_K;
+        static constexpr uint32_t qi       = QK_K / QK8_1;
+        static constexpr uint32_t qr       = 1;
+        static constexpr uint32_t vdr_mmvq = 1;
+    };
+
+    static constexpr std::pair<int, int> get_block_offset(const int ib, const int nblocks) {
+        return { ggml_sycl_layout_at<L>(F0, ib, nblocks), ggml_sycl_layout_at<L>(F1, ib, nblocks) };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int ib) {
+        const int nblocks = nrows * (ncols / QK_K);
+        return { ggml_sycl_layout_at<L>(F2, ib, nblocks), ggml_sycl_layout_at<L>(F3, ib, nblocks) };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }
+};
+
+using iq2_xxs_layout = ggml_sycl_layout<block_iq2_xxs>;
+using iq2_xs_layout  = ggml_sycl_layout<block_iq2_xs>;
+using iq2_s_layout   = ggml_sycl_layout<block_iq2_s>;
+
+template <> struct block_q_t<GGML_TYPE_IQ2_XXS>
+    : block_q_layout<block_iq2_xxs, iq2_xxs_layout::QS, iq2_xxs_layout::D> {};
+template <> struct block_q_t<GGML_TYPE_IQ2_XS>
+    : block_q_layout<block_iq2_xs, iq2_xs_layout::QS, iq2_xs_layout::SC, iq2_xs_layout::D> {};
+template <> struct block_q_t<GGML_TYPE_IQ2_S>
+    : block_q_layout<block_iq2_s, iq2_s_layout::QS, iq2_s_layout::QH, iq2_s_layout::SC, iq2_s_layout::D> {};
 
 template <> struct block_q_t<GGML_TYPE_Q8_0> {
     struct traits {

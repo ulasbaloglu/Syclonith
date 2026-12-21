@@ -1769,6 +1769,12 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
 static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_ASSERT(dev->reg != nullptr);
 
+    // The current OpenVINO GDN translator does not consume deferred-replay
+    // inputs. Keep those nodes on a backend that understands src[6]/src[7].
+    if (op->op == GGML_OP_GATED_DELTA_NET && (op->src[6] != nullptr || op->src[7] != nullptr)) {
+        return {false, "GATED_DELTA_NET deferred replay is not supported"};
+    }
+
     ggml_backend_openvino_device_context * dev_ctx = (ggml_backend_openvino_device_context *) dev->context;
     if (dev_ctx->ov_name != ggml_openvino_get_device_name()) {
         // Data placed on a non-selected device (e.g. with -dev) can never run here; stop with a hint

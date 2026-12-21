@@ -79,6 +79,7 @@
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
+#include "ggml-sycl/top-k-mask.hpp"
 #include "ggml-sycl/qsa-select.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
@@ -3319,6 +3320,12 @@ catch (sycl::exception const &exc) {
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
 #endif
 
+// Optional one-time in-place reorder for the IQ SoA fused-GEMM prefill path. Defined next to
+// reorder_qw(), after the format-specific reorder implementations.
+static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggml_tensor * src0,
+                                      const char * src0_data, const ggml_tensor * src1, ggml_tensor * dst,
+                                      int64_t row_diff, int64_t ncols);
+
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -3379,12 +3386,18 @@ inline void ggml_sycl_op_mul_mat_sycl(
     }
 #endif
 
-    // dequantize inside the GEMM instead of writing the f16 weights out and reading them back; src1
-    // goes in its own type, so there is no separate conversion pass
-    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
-        ggml_sycl_fused_dequant_gemm(src0->type, src0_dd_i, src1_ddf_i, src1->type, ggml_sycl_src1_prec(dst), dst_dd_i,
-                                     row_diff, src1_ncols, ne10, ldc, ctx.pool(), stream)) {
-        return;
+    // Dequantize inside the GEMM instead of writing the f16 weights out and reading them back; src1
+    // goes in its own type, so there is no separate conversion pass. IQ2/IQ3 can optionally install
+    // their persistent SoA layout first, allowing the fused A stage to read each field as a stream.
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1]) {
+        opt_for_fused_gemm_iq_soa(&ctx, src0, src0_dd_i, src1, dst, row_diff, src1_ncols);
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const bool src0_reordered = extra != nullptr && extra->optimized_feature.reorder;
+        if (ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type,
+                                         ggml_sycl_src1_prec(dst), dst_dd_i, row_diff, src1_ncols, ne10, ldc,
+                                         ctx.pool(), stream)) {
+            return;
+        }
     }
 
     // the f16 route converts src1 to f16 [TAG_GGML_PREC]
@@ -4460,6 +4473,15 @@ inline bool ggml_sycl_supports_reorder_dmmv(enum ggml_type type) {
     }
 }
 
+static bool ggml_sycl_iq2_reorder_mmvq_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_IQ2_REORDER_MMVQ");
+        // Enable reordered IQ2 MMVQ by default; set =0 to use the established path.
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
 inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:
@@ -4470,6 +4492,10 @@ inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+            return ggml_sycl_iq2_reorder_mmvq_enabled();
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
             return true;
@@ -4995,6 +5021,34 @@ static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int
     return true;
 }
 
+// Reorder a slice according to its ggml_sycl_layout table: the first field is
+// planarized at the front and remaining fields are written into their SoA streams.
+template <typename block_t>
+static bool reorder_qw_layout(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
+    using L = ggml_sycl_layout<block_t>;
+    static_assert(L::N > 1 && !L::seg[1].join, "the first field has an independent stream");
+    return reorder_qw_planar<block_t>(
+        __func__, data_device, size, L::seg[0].aos, L::seg[0].size,
+        [](const block_t & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+            const uint8_t * src = reinterpret_cast<const uint8_t *>(&x);
+            for (int f = 1; f < L::N; ++f) {
+                uint8_t * dst = tail + ggml_sycl_layout_at<L>(f, ib, nblocks) - nblocks * L::seg[0].size;
+                for (int j = 0; j < L::seg[f].size; ++j) dst[j] = src[L::seg[f].aos + j];
+            }
+        }, stream);
+}
+
+template <typename F>
+static bool reorder_qw_each_expert(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, F && reorder) {
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (!reorder(data_device + e * expert_bytes, expert_bytes)) {
+            if (e > 0) GGML_ABORT("%s: reorder failed after %lld of %lld experts", __func__, (long long) e, (long long) n_expert);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
     return reorder_qw_planar<block_q2_K>(__func__, data_device, size, offsetof(block_q2_K, qs), QK_K / 4,
@@ -5094,6 +5148,12 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
         switch (src0->type) {
             case GGML_TYPE_Q8_0:
                 return reorder_qw_q8_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ2_XXS:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_xxs>(x, n, stream); });
+            case GGML_TYPE_IQ2_XS:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_xs>(x, n, stream); });
+            case GGML_TYPE_IQ2_S:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_s>(x, n, stream); });
             case GGML_TYPE_Q4_K:
                 return reorder_qw_q4_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q5_K:
@@ -5122,6 +5182,12 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
             return reorder_qw_q5_k(data_device, size, 0, stream);
         case GGML_TYPE_Q6_K:
             return reorder_qw_q6_k(data_device, size, 0, stream);
+        case GGML_TYPE_IQ2_XXS:
+            return reorder_qw_layout<block_iq2_xxs>(data_device, size, stream);
+        case GGML_TYPE_IQ2_XS:
+            return reorder_qw_layout<block_iq2_xs>(data_device, size, stream);
+        case GGML_TYPE_IQ2_S:
+            return reorder_qw_layout<block_iq2_s>(data_device, size, stream);
         case GGML_TYPE_IQ3_XXS:
             return reorder_qw_iq3_xxs(data_device, size, stream);
         case GGML_TYPE_IQ3_S:
@@ -5146,6 +5212,9 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
         return;
     }
 
+    if (src0->type == GGML_TYPE_IQ2_XXS && ((uintptr_t) src0->data % 4 != 0)) {
+        return;
+    }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || extra->optimized_feature.reorder) {
         return;  // Skip permutations and already reordered tensors
@@ -5180,11 +5249,21 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K &&
-        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4) {
+        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 &&
+        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S) {
+        return;
+    }
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) &&
+        !ggml_sycl_iq2_reorder_mmvq_enabled()) {
         return;
     }
     // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
     if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+        return;
+    }
+    // IQ2_XXS reordered DP4A reads its packed sign/scale word as a 32-bit value.
+    // Expert slices with an odd number of 66-byte blocks alternate 2-byte alignment.
+    if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
@@ -5193,6 +5272,63 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.reorder = true;
+    }
+}
+
+// The fused IQ GEMM is limited to at most GGML_SYCL_FG_MAX_N activation rows. SoA reordering
+// is enabled by default; set GGML_SYCL_FG_IQ_SOA=0 to disable it for A/B testing. The device-side
+// weight layout is persistent, so all subsequent consumers must honour the reorder flag.
+static bool ggml_sycl_fg_iq_soa_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_FG_IQ_SOA");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_sycl_is_fused_iq_soa_type(ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+}
+
+static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggml_tensor * src0,
+                                      const char * src0_data, const ggml_tensor * src1, ggml_tensor * dst,
+                                      int64_t row_diff, int64_t ncols) {
+    if (!ggml_sycl_fg_iq_soa_enabled() || !g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder ||
+        g_ggml_sycl_prioritize_dmmv || src0 == nullptr || src1 == nullptr || dst == nullptr ||
+        !ggml_sycl_is_fused_iq_soa_type(src0->type)) {
+        return;
+    }
+    // This helper is called from a per-device GEMM op. Reordering is safe only when that
+    // pointer is the complete, contiguous tensor, not a split-device or batched sub-slice.
+    if (ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src0_data != (const char *) src0->data ||
+        row_diff != src0->ne[1] || ncols <= 8 || ncols > GGML_SYCL_FG_MAX_N) {
+        return;
+    }
+    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_BF16) {
+        return;
+    }
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0->type) ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0->type, row_diff, ncols, src0->ne[0], row_diff) ||
+        !ggml_sycl_supports_reorder_mmvq(src0->type)) {
+        return;
+    }
+    // IQ2_XXS's reordered decoder reads each packed sign/scale dword as a 32-bit word.
+    if (src0->type == GGML_TYPE_IQ2_XXS && (uintptr_t) src0->data % 4 != 0) {
+        return;
+    }
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra == nullptr || extra->optimized_feature.reorder) {
+        return;
+    }
+    if (reorder_qw(src0, ctx->stream())) {
+        extra->optimized_feature.reorder = true;
+        if (g_ggml_sycl_debug) {
+            GGML_LOG_INFO("SYCL fused GEMM: IQ SoA weight layout installed for %s (M=%lld, N=%lld)\n",
+                          ggml_type_name(src0->type), (long long) row_diff, (long long) ncols);
+        }
     }
 }
 
@@ -5891,6 +6027,10 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     }
 
     if (use_reorder) {
+        if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) {
+            GGML_SYCL_DEBUG("[SYCL] IQ2 reordered MoE DP4A/MMVQ selected: type=%s, ncols=%lld\n",
+                            ggml_type_name(src0->type), (long long) ne10);
+        }
         return ggml_sycl_mul_mat_vec_q_id_reorder(
             src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
             (float *) dst->data, (int) ne10, nrows, n_experts_used,
@@ -6500,7 +6640,10 @@ static void mmid_counting_sort_rows(
 }
 
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
-                                 ggml_tensor *dst) try {
+                                 ggml_tensor *dst, ggml_tensor *relu_sqr_output = nullptr,
+                                 float relu_sqr_scale_in = 1.0f, float relu_sqr_scale_out = 1.0f,
+                                 bool relu_sqr_has_clamp = false, bool *relu_sqr_xmx_fused = nullptr) try {
+    if (relu_sqr_xmx_fused != nullptr) *relu_sqr_xmx_fused = false;
     const bool is_sum = ggml_mul_mat_id_is_sum(dst);
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/is_sum ? 4 : 3);
     const ggml_tensor *src0 = dst->src[0];
@@ -6744,7 +6887,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
         // The optimized down-sum path writes each weighted XMX tile directly to the final
         // [M, n_tokens] output. It does not allocate the much larger [M, top_k, n_tokens]
-        // product tensor. This is intentionally limited to contiguous Q4_K/Q5_K expert weights.
+        // product tensor. IQ3_XXS is supported behind its explicit grouped-XMX opt-in.
         bool fused_sum = false;
         if (is_sum && n_valid_rows > 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
             ggml_is_contiguous(route_weights) && src1->type == GGML_TYPE_F32 &&
@@ -6755,7 +6898,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
             const bool src0_reordered = src0->extra &&
                 ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-            if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
+            if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                src0->type == GGML_TYPE_IQ3_XXS) {
                 fused_sum = ggml_sycl_grouped_xmxg_q4k_q5k_sum(
                     src0->type, src0_reordered, src0_original, nb02,
                     (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
@@ -6766,7 +6910,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
         if (fused_sum) {
             if (g_ggml_sycl_debug) {
-                GGML_LOG_INFO("SYCL MoE down sum: fused Q4_K/Q5_K XMX weighted-reduction path active\n");
+                GGML_LOG_INFO("SYCL MoE down sum: fused quantized XMX weighted-reduction path active\n");
             }
             return;
         }
@@ -6790,7 +6934,64 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         dst_contiguous.alloc(compact_bytes);
         dst_row.data = dst_contiguous.get();
 
-        char * zero_target = is_sum ? dst_products.get() : dst_original;
+        bool grouped = false;
+        bool relu_sqr_grouped = false;
+        if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
+            // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
+            // anyway: install it here already, so prefill does not depend on whether a decode ran before
+            if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+                ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+                opt_for_reorder_id(&ctx, src0);
+            }
+            const bool src0_reordered =
+                src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+            bool xmxg = false;
+            if (src0->type == GGML_TYPE_IQ3_XXS && relu_sqr_output != nullptr &&
+                relu_sqr_xmx_fused != nullptr) {
+                // For the NemoChonk path, apply ReLU-squared to each FP32 XMX accumulator
+                // before writing the compact output. This skips both the raw MMID write and
+                // the follow-up activation kernel when the grouped IQ3 shape is eligible.
+                relu_sqr_grouped = ggml_sycl_grouped_xmxg_q4k_q5k(
+                    src0->type, src0_reordered, src0_original, nb02,
+                    (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
+                    (float *) dst_contiguous.get(), expert_row_offsets.data(), n_as,
+                    ne01, ne10, n_routed_rows, ctx.pool(), stream, true,
+                    relu_sqr_scale_in, relu_sqr_scale_out, relu_sqr_has_clamp);
+                xmxg = relu_sqr_grouped;
+            }
+            if (!xmxg && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                          src0->type == GGML_TYPE_IQ3_XXS)) {
+                xmxg = ggml_sycl_grouped_xmxg_q4k_q5k(
+                    src0->type, src0_reordered, src0_original, nb02,
+                    (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
+                    (float *) dst_contiguous.get(), expert_row_offsets.data(), n_as,
+                    ne01, ne10, n_routed_rows, ctx.pool(), stream);
+            }
+            grouped = xmxg;
+            if (relu_sqr_grouped && relu_sqr_xmx_fused != nullptr) {
+                *relu_sqr_xmx_fused = true;
+            }
+            if (!grouped) {
+                grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
+                                                         (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
+                                                         (float *) dst_contiguous.get(),
+                                                         expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
+                                                         ctx.mmid_tile_schedule_host, ctx.pool(), stream);
+            }
+            if (g_ggml_sycl_debug &&
+                (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                 src0->type == GGML_TYPE_IQ3_XXS)) {
+                const char * type_name = src0->type == GGML_TYPE_Q4_K ? "Q4_K" :
+                    (src0->type == GGML_TYPE_Q5_K ? "Q5_K" : "IQ3_XXS");
+                GGML_LOG_INFO("SYCL MoE prefill: %s XMX path %s for %s\n",
+                              xmxg ? (relu_sqr_grouped ? "grouped MMID+ReLU-SQR" : "large-tile grouped") : "existing grouped dequant-GEMM",
+                              grouped ? "active" : "unavailable; using per-expert fallback", type_name);
+            }
+        }
+
+        char * zero_target = is_sum ? dst_products.get() :
+            (relu_sqr_grouped ? (char *) relu_sqr_output->data : dst_original);
         const size_t zero_nb1 = is_sum ? product_nb1 : nb1;
         const size_t zero_nb2 = is_sum ? product_nb2 : nb2;
         if (use_gpu_mmid_sort) {
@@ -6812,42 +7013,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                     });
             });
             SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-        }
-
-        bool grouped = false;
-        if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
-            dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
-            // the grouped GEMM reads the reorder (SoA) layout faster, and the first decode step installs it
-            // anyway: install it here already, so prefill does not depend on whether a decode ran before
-            if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-                ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-                opt_for_reorder_id(&ctx, src0);
-            }
-            const bool src0_reordered =
-                src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-            bool xmxg = false;
-            if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
-                xmxg = ggml_sycl_grouped_xmxg_q4k_q5k(
-                    src0->type, src0_reordered, src0_original, nb02,
-                    (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
-                    (float *) dst_contiguous.get(), expert_row_offsets.data(), n_as,
-                    ne01, ne10, n_routed_rows, ctx.pool(), stream);
-            }
-            grouped = xmxg;
-            if (!grouped) {
-                grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
-                                                         (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
-                                                         (float *) dst_contiguous.get(),
-                                                         expert_row_offsets.data(), n_as, ne01, ne10, n_routed_rows,
-                                                         ctx.mmid_tile_schedule_host, ctx.pool(), stream);
-            }
-            if (g_ggml_sycl_debug &&
-                (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
-                GGML_LOG_INFO("SYCL MoE prefill: %s XMX path %s for %s\n",
-                              xmxg ? "large-tile grouped" : "existing grouped dequant-GEMM",
-                              grouped ? "active" : "unavailable; using per-expert fallback",
-                              src0->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K");
-            }
         }
 
         for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
@@ -6885,7 +7050,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             stream->submit([&](sycl::handler &cgh) {
                 const char *__restrict__ dst_contiguous_get = dst_contiguous.get();
                 const mmid_row_mapping *__restrict__ dev_row_mapping_get = dev_row_mapping.get();
-                char * scatter_dst = is_sum ? dst_products.get() : dst_original;
+                char * scatter_dst = is_sum ? dst_products.get() :
+                    (relu_sqr_grouped ? (char *) relu_sqr_output->data : dst_original);
                 const size_t scatter_nb1 = is_sum ? product_nb1 : nb1;
                 const size_t scatter_nb2 = is_sum ? product_nb2 : nb2;
                 cgh.parallel_for(
@@ -8341,6 +8507,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_TOP_K:
             ggml_sycl_op_top_k(ctx, dst);
             break;
+        case GGML_OP_TOP_K_MASK:
+            ggml_sycl_op_top_k_mask(ctx, dst);
+            break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             ggml_sycl_op_timestep_embedding(ctx, dst);
             break;
@@ -8640,6 +8809,177 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// IQ3_XXS MoE fusion remains explicitly opt-in, matching the grouped XMXG IQ3 path.
+static bool ggml_sycl_moe_iq3_xxs_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_XMXG_IQ3_XXS");
+#if defined(GGML_SYCL_MOE_XMXG_IQ3_XXS_DEFAULT)
+        constexpr bool default_enabled = GGML_SYCL_MOE_XMXG_IQ3_XXS_DEFAULT != 0;
+#else
+        constexpr bool default_enabled = false;
+#endif
+        const bool result = value == nullptr ? default_enabled : std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_XMXG_IQ3_XXS: %d (%s)\n", result ? 1 : 0,
+                      value == nullptr ? "build default" : "environment override");
+        return result;
+    }();
+    return enabled;
+}
+
+// Let the exact F32 activation epilogue be A/B tested independently of the
+// F16/BF16 grouped IQ3 XMX GEMM. When unset, it follows the IQ3 opt-in flag.
+static bool ggml_sycl_moe_relu_sqr_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SYCL_MOE_RELU_SQR_FUSED");
+        const bool result = value == nullptr ? ggml_sycl_moe_iq3_xxs_enabled() : std::atoi(value) != 0;
+        GGML_LOG_INFO("GGML_SYCL_MOE_RELU_SQR_FUSED: %d (%s)\n", result ? 1 : 0,
+                      value == nullptr ? "follows IQ3_XXS opt-in" : "environment override");
+        return result;
+    }();
+    return enabled;
+}
+
+struct ggml_sycl_moe_relu_sqr_match {
+    ggml_tensor * output = nullptr;
+    int last_idx = -1;
+    float scale_in = 1.0f;
+    float scale_out = 1.0f;
+    bool has_clamp = false;
+};
+
+static bool ggml_sycl_moe_relu_sqr_same_shape(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (a->ne[d] != b->ne[d]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An intermediate can be skipped only when it is not a graph output and the
+// expected next node is its sole consumer. This keeps the matcher conservative
+// in graphs where the MMID or one of the activation values is reused elsewhere.
+static bool ggml_sycl_moe_relu_sqr_only_consumer(const ggml_cgraph * cgraph,
+                                                 const ggml_tensor * value,
+                                                 const ggml_tensor * expected_consumer) {
+    if (value == nullptr || expected_consumer == nullptr ||
+        (value->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+    int consumers = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] == value) {
+                if (node != expected_consumer) {
+                    return false;
+                }
+                ++consumers;
+            }
+        }
+    }
+    return consumers == 1;
+}
+
+static bool ggml_sycl_match_iq3xxs_moe_relu_sqr(const ggml_cgraph * cgraph, int node_idx,
+                                                ggml_sycl_moe_relu_sqr_match & match) {
+    match = {};
+    if (cgraph == nullptr || node_idx < 0 || node_idx >= cgraph->n_nodes ||
+        node_idx + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    ggml_tensor * mmid = cgraph->nodes[node_idx];
+    if (mmid == nullptr || mmid->op != GGML_OP_MUL_MAT_ID || ggml_mul_mat_id_is_sum(mmid) ||
+        mmid->src[0] == nullptr || mmid->src[0]->type != GGML_TYPE_IQ3_XXS ||
+        mmid->type != GGML_TYPE_F32 || !ggml_is_contiguous(mmid) ||
+        (mmid->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+
+    ggml_tensor * relu = nullptr;
+    ggml_tensor * sqr = nullptr;
+    int sqr_idx = node_idx + 2;
+    float scale_in = 1.0f;
+    float scale_out = 1.0f;
+    bool has_clamp = false;
+
+    ggml_tensor * first = cgraph->nodes[node_idx + 1];
+    if (first->op == GGML_OP_SCALE) {
+        // Exact build_relu_clamp() pattern:
+        // SCALE(x, 1/limit) -> TANH -> SCALE(x, limit) -> RELU -> SQR.
+        if (node_idx + 5 >= cgraph->n_nodes) {
+            return false;
+        }
+        ggml_tensor * tanh = cgraph->nodes[node_idx + 2];
+        ggml_tensor * scale2 = cgraph->nodes[node_idx + 3];
+        relu = cgraph->nodes[node_idx + 4];
+        sqr = cgraph->nodes[node_idx + 5];
+        if (first->src[0] != mmid || tanh->op != GGML_OP_UNARY ||
+            ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH || tanh->src[0] != first ||
+            scale2->op != GGML_OP_SCALE || scale2->src[0] != tanh ||
+            relu->op != GGML_OP_UNARY || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU ||
+            relu->src[0] != scale2 || sqr->op != GGML_OP_SQR || sqr->src[0] != relu) {
+            return false;
+        }
+        scale_in = ggml_get_op_params_f32(first, 0);
+        scale_out = ggml_get_op_params_f32(scale2, 0);
+        if (!std::isfinite(scale_in) || !std::isfinite(scale_out) ||
+            scale_in == 0.0f || scale_out == 0.0f ||
+            ggml_get_op_params_f32(first, 1) != 0.0f ||
+            ggml_get_op_params_f32(scale2, 1) != 0.0f) {
+            return false;
+        }
+        has_clamp = true;
+        sqr_idx = node_idx + 5;
+        if (first->type != GGML_TYPE_F32 || tanh->type != GGML_TYPE_F32 ||
+            scale2->type != GGML_TYPE_F32 || !ggml_is_contiguous(first) ||
+            !ggml_is_contiguous(tanh) || !ggml_is_contiguous(scale2) ||
+            (first->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (tanh->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (scale2->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            !ggml_sycl_moe_relu_sqr_same_shape(mmid, first) ||
+            !ggml_sycl_moe_relu_sqr_same_shape(mmid, tanh) ||
+            !ggml_sycl_moe_relu_sqr_same_shape(mmid, scale2)) {
+            return false;
+        }
+        if (!ggml_sycl_moe_relu_sqr_only_consumer(cgraph, first, tanh) ||
+            !ggml_sycl_moe_relu_sqr_only_consumer(cgraph, tanh, scale2) ||
+            !ggml_sycl_moe_relu_sqr_only_consumer(cgraph, scale2, relu)) {
+            return false;
+        }
+    } else {
+        // build_relu_clamp() omits the tanh clamp when relu_clamp <= 0.
+        relu = first;
+        sqr = cgraph->nodes[node_idx + 2];
+        if (relu->op != GGML_OP_UNARY || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU ||
+            relu->src[0] != mmid || sqr->op != GGML_OP_SQR || sqr->src[0] != relu) {
+            return false;
+        }
+    }
+
+    if (sqr == nullptr || relu == nullptr || sqr->type != GGML_TYPE_F32 ||
+        relu->type != GGML_TYPE_F32 || !ggml_is_contiguous(relu) || !ggml_is_contiguous(sqr) ||
+        (relu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (sqr->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        !ggml_sycl_moe_relu_sqr_same_shape(mmid, relu) ||
+        !ggml_sycl_moe_relu_sqr_same_shape(mmid, sqr) ||
+        !ggml_sycl_moe_relu_sqr_only_consumer(cgraph, mmid, first) ||
+        !ggml_sycl_moe_relu_sqr_only_consumer(cgraph, relu, sqr)) {
+        return false;
+    }
+
+    match.output = sqr;
+    match.last_idx = sqr_idx;
+    match.scale_in = scale_in;
+    match.scale_out = scale_out;
+    match.has_clamp = has_clamp;
+    return true;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph,
                                                    const ggml_sycl_moe_scratch_view * graph_moe_scratch) {
     if (g_ggml_sycl_debug) {
@@ -8682,6 +9022,37 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
                 i = conv_window.last_idx;
                 conv_window = {};
+                continue;
+            }
+        }
+
+        // NemoChonk uses one IQ3_XXS up projection followed by ReLU-squared, not SwiGLU.
+        // Keep the IQ3 path opt-in and only consume the exact, single-consumer F32 graph.
+        // Eligible large-prefill shapes fuse the activation into the grouped IQ3 XMX GEMM.
+        // Unsupported shapes/decode retain the normal MMID path plus one F32 activation kernel.
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] != nullptr &&
+            node->src[0]->type == GGML_TYPE_IQ3_XXS && g_ggml_sycl_enable_fusion &&
+            ggml_sycl_moe_relu_sqr_enabled()) {
+            ggml_sycl_moe_relu_sqr_match relu_sqr;
+            if (ggml_sycl_match_iq3xxs_moe_relu_sqr(cgraph, i, relu_sqr)) {
+                bool relu_sqr_xmx_fused = false;
+                ggml_sycl_mul_mat_id(*sycl_ctx, node, relu_sqr.output,
+                                     relu_sqr.scale_in, relu_sqr.scale_out,
+                                     relu_sqr.has_clamp, &relu_sqr_xmx_fused);
+                if (!relu_sqr_xmx_fused) {
+                    // Decode, short-batch, and unsupported-shape fallbacks preserve the
+                    // normal MMID result and use the same-order F32 activation epilogue.
+                    ggml_sycl_moe_relu_sqr_fused(*sycl_ctx, node, relu_sqr.output,
+                                                  relu_sqr.scale_in, relu_sqr.scale_out,
+                                                  relu_sqr.has_clamp);
+                }
+                if (g_ggml_sycl_debug) {
+                    GGML_LOG_INFO("[SYCL][MOE-RELU-SQR][IQ3_XXS] activation nodes %d..%d (XMX epilogue=%d clamp=%d scale_in=%g scale_out=%g)\n",
+                                  i, relu_sqr.last_idx, relu_sqr_xmx_fused ? 1 : 0,
+                                  relu_sqr.has_clamp ? 1 : 0,
+                                  (double) relu_sqr.scale_in, (double) relu_sqr.scale_out);
+                }
+                i = relu_sqr.last_idx;
                 continue;
             }
         }
@@ -10180,6 +10551,26 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 ggml_is_contiguous(src0) &&
                 k > 0 && k <= src0->ne[0] && live_count_ok;
         }
+        case GGML_OP_TOP_K_MASK: {
+            const ggml_tensor * mask = op->src[0];
+            const ggml_tensor * top_k = op->src[1];
+            const ggml_tensor * score = op->src[2];
+            const ggml_tensor * blocks = op->src[3];
+            const ggml_tensor * extra = op->src[4];
+            return mask && top_k &&
+                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                op->type == mask->type && mask->nb[0] == ggml_type_size(mask->type) &&
+                top_k->type == GGML_TYPE_I32 &&
+                top_k->ne[1] % mask->ne[1] == 0 &&
+                top_k->ne[2] % mask->ne[2] == 0 &&
+                top_k->ne[3] % mask->ne[3] == 0 &&
+                (!score || (score->type == GGML_TYPE_F32 &&
+                    score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3])) &&
+                (!blocks || (blocks->type == GGML_TYPE_I32 && blocks->ne[2] == 1 && blocks->ne[3] == 1 &&
+                    (!score || blocks->ne[1] == score->ne[0]))) &&
+                (!extra || (extra->type == GGML_TYPE_I32 &&
+                    extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]));
+        }
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
         case GGML_OP_ACC:
@@ -10194,10 +10585,42 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_GATED_LINEAR_ATTN:
-        case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                const ggml_tensor * stash = op->src[6];
+                const ggml_tensor * ctl   = op->src[7];
+                const int64_t S_v = op->src[2]->ne[0];
+
+                // The SYCL GDN kernel is instantiated for these state widths.
+                if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                    return false;
+                }
+
+                // Ordinary GDN remains unchanged. Replay is supported only by the
+                // single-sequence, K=1 path implemented in gated_delta_net.cpp.
+                if (stash == nullptr && ctl == nullptr) {
+                    return true;
+                }
+                if (stash == nullptr || ctl == nullptr ||
+                    ggml_get_op_params_i32(op, 0) != 1 || op->src[2]->ne[3] != 1) {
+                    return false;
+                }
+
+                const int64_t expected_row =
+                    op->src[1]->ne[0] * op->src[1]->ne[1] +
+                    op->src[2]->ne[0] * op->src[2]->ne[1] +
+                    op->src[3]->ne[0] * op->src[2]->ne[1] +
+                    op->src[2]->ne[1];
+
+                return stash->type == GGML_TYPE_F32 &&
+                       ggml_is_contiguous(stash) && stash->ne[0] == expected_row &&
+                       stash->ne[1] > 0 && stash->ne[1] % 2 == 0 &&
+                       ctl->type == GGML_TYPE_I32 && ggml_is_contiguous(ctl) &&
+                       ggml_nelements(ctl) == 3;
+            }
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&

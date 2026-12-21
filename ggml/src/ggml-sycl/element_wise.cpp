@@ -1441,6 +1441,35 @@ void ggml_sycl_hardswish(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_op_hardswish(ctx, dst);
 }
 
+void ggml_sycl_moe_relu_sqr_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                  ggml_tensor * dst, float scale_in, float scale_out, bool has_clamp) {
+    GGML_ASSERT(src != nullptr && dst != nullptr);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_nelements(src) == ggml_nelements(dst));
+
+    GGML_ASSERT(src->data != nullptr && dst->data != nullptr);
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    const float * src_data = (const float *) src->data;
+    float * dst_data = (float *) dst->data;
+    const size_t n = (size_t) ggml_nelements(src);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const queue_ptr stream = ctx.stream();
+
+    // Preserve the graph's F32 operation order exactly: (x * inv_limit), tanh,
+    // (* limit), ReLU, then square. Intermediate F32 tensors are elided.
+    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        float x = src_data[idx[0]];
+        if (has_clamp) {
+            x = x * scale_in;
+            x = op_tanh(x);
+            x = x * scale_out;
+        }
+        x = op_relu(x);
+        dst_data[idx[0]] = x * x;
+    });
+}
+
 void ggml_sycl_exp(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_exp(ctx, dst);

@@ -11203,6 +11203,11 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
         case GGML_OP_GATED_DELTA_NET:
             {
+                // The OpenCL GDN kernel does not consume the deferred-replay
+                // stash/control inputs. Let the scheduler place replay GDN on CPU.
+                if (op->src[6] != nullptr || op->src[7] != nullptr) {
+                    return false;
+                }
                 // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}.
                 if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
                     return false;

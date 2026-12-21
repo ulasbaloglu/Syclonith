@@ -15,6 +15,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1221,6 +1222,65 @@ static void common_init_sampler_from_model(
     get_int32(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT),        sparams.mirostat,        common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT);
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_TAU),    sparams.mirostat_tau,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_TAU);
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA),    sparams.mirostat_eta,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
+
+    // Nemotron-Labs Cascade-3's published generation settings differ from llama.cpp's
+    // generic defaults. In particular, top-k and min-p filtering can remove a low-probability
+    // end-of-turn token and leave the model repeating its final sentence instead of stopping.
+    // Apply the model-specific defaults only when the user and the GGUF have not supplied
+    // a value; explicit CLI/API settings and embedded sampling metadata always win.
+    char arch_buf[64] = {};
+    char name_buf[256] = {};
+    const bool is_nemotron_cascade3 =
+        llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf)) > 0 &&
+        llama_model_meta_val_str(model, "general.name", name_buf, sizeof(name_buf)) > 0 &&
+        (std::strcmp(arch_buf, "nemotron_h") == 0 || std::strcmp(arch_buf, "nemotron_h_moe") == 0) &&
+        [&]() {
+            std::string name = name_buf;
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return name.find("cascade-3") != std::string::npos ||
+                   name.find("cascade 3") != std::string::npos;
+        }();
+
+    if (is_nemotron_cascade3) {
+        const auto has_sampling_metadata = [&](const char * key) {
+            char value[64] = {};
+            return llama_model_meta_val_str(model, key, value, sizeof(value)) > 0;
+        };
+        bool changed = false;
+
+        const char * key_top_k = llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_TOP_K);
+        const char * key_top_p = llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_TOP_P);
+        const char * key_min_p = llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIN_P);
+        const char * key_temp  = llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_TEMP);
+
+        if (!(config & common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_TOP_K) &&
+            !has_sampling_metadata(key_top_k)) {
+            sparams.top_k = 0; // disabled (NVIDIA: top_k = -1)
+            changed = true;
+        }
+        if (!(config & common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_TOP_P) &&
+            !has_sampling_metadata(key_top_p)) {
+            sparams.top_p = 0.95f;
+            changed = true;
+        }
+        if (!(config & common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIN_P) &&
+            !has_sampling_metadata(key_min_p)) {
+            sparams.min_p = 0.0f; // disabled (Cascade-3 GGUF run guidance)
+            changed = true;
+        }
+        if (!(config & common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_TEMP) &&
+            !has_sampling_metadata(key_temp)) {
+            sparams.temp = 1.0f;
+            changed = true;
+        }
+
+        if (changed) {
+            LOG_INF("%s: using Nemotron Cascade-3 sampling defaults: temp=%.2f, top_p=%.2f, top_k=%d, min_p=%.2f\n",
+                    __func__, (double) sparams.temp, (double) sparams.top_p, sparams.top_k, (double) sparams.min_p);
+        }
+    }
 }
 
 struct common_init_result::impl {
