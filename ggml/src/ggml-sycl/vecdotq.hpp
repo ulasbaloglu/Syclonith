@@ -2119,19 +2119,18 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_S> {
 
 #define VDR_IQ3_S_Q8_1_MMVQ 1
 
+// IQ3_S DP4A core with the Q8_1 activation words passed separately. MoE paired-row
+// kernels can load these eight words once and reuse them for two weight rows.
 static __dpct_inline__ float
-vec_dot_iq3_s_q8_1(const void *__restrict__ vbq,
-                   const block_q8_1 *__restrict__ bq8_1, const int &iqs,
-                   const uint32_t *iq3s_grid) {
+vec_dot_iq3_s_q8_1_dp4a_ilp(const block_iq3_s *__restrict__ bq2,
+                            const int *__restrict__ q8_words,
+                            const float q8_d, const int ib32,
+                            const uint32_t *iq3s_grid) {
 #if QK_K == 256
-    const block_iq3_s * bq2 = (const block_iq3_s *) vbq;
-
-    const int ib32 = iqs;
     const uint8_t * qs = bq2->qs + 8 * ib32;
-    const int * q8_words = (const int *) bq8_1[ib32].qs;
 
-    // Keep all IQ3_S codebook, sign and scale reconstruction unchanged. Only
-    // split the eight exact integer dot products into independent partials.
+    // Keep the canonical IQ3_S codebook, sign and scale reconstruction unchanged.
+    // Independent integer partials expose DP4A instruction-level parallelism.
     const uint32_t g0 = iq3s_grid[qs[0] | ((bq2->qh[ib32] << 8) & 256)];
     const uint32_t g1 = iq3s_grid[qs[1] | ((bq2->qh[ib32] << 7) & 256)];
     const uint32_t g2 = iq3s_grid[qs[2] | ((bq2->qh[ib32] << 6) & 256)];
@@ -2176,8 +2175,23 @@ vec_dot_iq3_s_q8_1(const void *__restrict__ vbq,
     const float d =
         (float)bq2->d *
         (1 + 2 * ((bq2->scales[ib32 / 2] >> 4 * (ib32 % 2)) & 0xf)) *
-        bq8_1[ib32].ds[0];
+        q8_d;
     return d * sumi;
+#else
+    assert(false);
+#endif
+}
+
+static __dpct_inline__ float
+vec_dot_iq3_s_q8_1(const void *__restrict__ vbq,
+                   const block_q8_1 *__restrict__ bq8_1, const int &iqs,
+                   const uint32_t *iq3s_grid) {
+#if QK_K == 256
+    const block_iq3_s * bq2 = (const block_iq3_s *) vbq;
+    const int ib32 = iqs;
+    const int * q8_words = (const int *) bq8_1[ib32].qs;
+    return vec_dot_iq3_s_q8_1_dp4a_ilp(
+        bq2, q8_words, bq8_1[ib32].ds[0], ib32, iq3s_grid);
 #else
     assert(false);
 #endif
