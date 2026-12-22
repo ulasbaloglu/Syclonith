@@ -6710,6 +6710,52 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// Non-contiguous F16/BF16 GEMV with src0 permuted across the row and batch axes.
+// This exercises the stride-aware SYCL path with src1 remaining contiguous.
+struct test_mul_mat_nc_permuted_src0 : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t k;
+    const int64_t batches;
+    const int64_t batches3;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, k, batches, batches3);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_nc_permuted_src0(ggml_type type_a, int64_t m, int64_t k,
+                                  int64_t batches = 2, int64_t batches3 = 1)
+        : type_a(type_a), m(m), k(k), batches(batches), batches3(batches3) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // Start with [K, batch, M, batch3], then expose [K, M, batch, batch3].
+        ggml_tensor * a_base = ggml_new_tensor_4d(ctx, type_a, k, batches, m, batches3);
+        ggml_set_name(a_base, "a_base");
+        ggml_set_param(a_base);
+
+        ggml_tensor * a = ggml_permute(ctx, a_base, 0, 2, 1, 3);
+        ggml_set_name(a, "a_permuted");
+
+        // A single activation vector per batch, broadcast over src0 dimension 3.
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, 1, batches, 1);
+        ggml_set_name(b, "b");
+        ggml_set_param(b);
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -12612,6 +12658,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 1));
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 4));
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 128, 4));
+
+    // Stride-aware non-contiguous F16/BF16 GEMV: permuted src0, contiguous F32 vector.
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_nc_permuted_src0(type_a, 32, 512, 2, 1));
+    }
+    // Dimension 3 is deliberately excluded from the specialised kernel; verify the F16
+    // batched path remains selected when src0 has multiple dimension-3 slices.
+    test_cases.emplace_back(new test_mul_mat_nc_permuted_src0(GGML_TYPE_F16, 32, 512, 2, 2));
 
     // FWHT tests
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));
