@@ -2451,51 +2451,79 @@ static void mul_mat_p021_f16_f32(
     }
 }
 
-static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
-    const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int ncols_x, const int nrows_x,
-    const int row_stride_x, const int channel_stride_x,const int channel_stride_y, const int channel_x_divisor,
-    const sycl::nd_item<3> &item_ct1) {
+#ifdef GGML_SYCL_HAS_BF16
+static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
+    const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int64_t ncols_x,
+    const int64_t nrows_x, const int64_t stride0_x, const int64_t stride1_x, const int64_t stride2_x,
+    const int64_t channel_stride_y, const int64_t channel_x_divisor, const sycl::nd_item<3> &item_ct1) {
 
-    const sycl::half *x = (const sycl::half *)vx;
+    const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *) vx;
 
-    const int row_x = item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                      item_ct1.get_local_id(1);
-    const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
-                        item_ct1.get_local_id(0);
-    const int channel_x = channel / channel_x_divisor;
+    const int64_t row_x = item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                          item_ct1.get_local_id(1);
+    const int64_t channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
+                            item_ct1.get_local_id(0);
+    const int64_t channel_x = channel / channel_x_divisor;
 
-    const int nrows_dst = nrows_x;
-    const int row_dst   = row_x;
-
-    const int idst = channel*nrows_dst + row_dst;
-
+    const int64_t idst = channel * nrows_x + row_x;
     float tmp = 0.0f;
 
-    for (int col_x0 = 0; col_x0 < ncols_x;
-         col_x0 += item_ct1.get_local_range(2)) {
-        const int col_x = col_x0 + item_ct1.get_local_id(2);
-
+    for (int64_t col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
+        const int64_t col_x = col_x0 + item_ct1.get_local_id(2);
         if (col_x >= ncols_x) {
             break;
         }
 
-        const int row_y = col_x;
+        const int64_t ix = (int64_t) channel_x * stride2_x + (int64_t) row_x * stride1_x +
+                           (int64_t) col_x * stride0_x;
+        const int64_t iy = (int64_t) channel * channel_stride_y + col_x;
+        tmp += (float) x[ix] * y[iy];
+    }
 
-        const int ix = channel_x*channel_stride_x + row_x*row_stride_x + col_x;
-        const int iy = channel * channel_stride_y + row_y;
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
+    }
 
-        const float xi =
-            sycl::vec<sycl::half, 1>(x[ix])
-                .convert<float, sycl::rounding_mode::automatic>()[0];
+    if (item_ct1.get_local_id(2) == 0) {
+        dst[idst] = tmp;
+    }
+}
+#endif // GGML_SYCL_HAS_BF16
 
+static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
+    const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int64_t ncols_x,
+    const int64_t nrows_x, const int64_t stride0_x, const int64_t stride1_x, const int64_t stride2_x,
+    const int64_t channel_stride_y, const int64_t channel_x_divisor, const sycl::nd_item<3> &item_ct1) {
+
+    const sycl::half *x = (const sycl::half *) vx;
+
+    const int64_t row_x = item_ct1.get_local_range(1) * item_ct1.get_group(1) +
+                          item_ct1.get_local_id(1);
+    const int64_t channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
+                            item_ct1.get_local_id(0);
+    const int64_t channel_x = channel / channel_x_divisor;
+
+    const int64_t idst = channel * nrows_x + row_x;
+    float tmp = 0.0f;
+
+    for (int64_t col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
+        const int64_t col_x = col_x0 + item_ct1.get_local_id(2);
+        if (col_x >= ncols_x) {
+            break;
+        }
+
+        const int64_t ix = (int64_t) channel_x * stride2_x + (int64_t) row_x * stride1_x +
+                           (int64_t) col_x * stride0_x;
+        const int64_t iy = (int64_t) channel * channel_stride_y + col_x;
+        const float xi = sycl::vec<sycl::half, 1>(x[ix])
+                             .convert<float, sycl::rounding_mode::automatic>()[0];
         tmp += xi * y[iy];
     }
 
-    // sum up partial sums and write back result
 #pragma unroll
     for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-        tmp +=
-            dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
+        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
     }
 
     if (item_ct1.get_local_id(2) == 0) {
@@ -2647,25 +2675,40 @@ static void ggml_mul_mat_p021_f16_f32_sycl(const void *vx, const float *y,
     }
 }
 
-static void ggml_mul_mat_vec_nc_f16_f32_sycl(
-    const void *vx, const float *y, float *dst, const int ncols_x,
-    const int nrows_x, const int row_stride_x, const int nchannels_x,
-    const int nchannels_y, const int channel_stride_x, const int channel_stride_y, queue_ptr stream) {
+#ifdef GGML_SYCL_HAS_BF16
+static void ggml_mul_mat_vec_nc_bf16_f32_sycl(
+    const void *vx, const float *y, float *dst, const int64_t ncols_x, const int64_t nrows_x,
+    const int64_t stride0_x, const int64_t stride1_x, const int64_t stride2_x,
+    const int64_t nchannels_x, const int64_t nchannels_y, const int64_t channel_stride_y, queue_ptr stream) {
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-    {
-        dpct::has_capability_or_fail(stream->get_device(),
-                                     {sycl::aspect::fp16});
+    stream->parallel_for(
+        sycl::nd_range<3>(block_nums * block_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            mul_mat_vec_nc_bf16_f32(vx, y, dst, ncols_x, nrows_x,
+                                    stride0_x, stride1_x, stride2_x, channel_stride_y,
+                                    nchannels_y / nchannels_x, item_ct1);
+        });
+}
+#endif // GGML_SYCL_HAS_BF16
 
-        stream->parallel_for(
-            sycl::nd_range<3>(block_nums * block_dims, block_dims),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                mul_mat_vec_nc_f16_f32(vx, y, dst, ncols_x, nrows_x,
-                                       row_stride_x, channel_stride_x, channel_stride_y,
-                                       nchannels_y / nchannels_x, item_ct1);
-            });
-    }
+static void ggml_mul_mat_vec_nc_f16_f32_sycl(
+    const void *vx, const float *y, float *dst, const int64_t ncols_x, const int64_t nrows_x,
+    const int64_t stride0_x, const int64_t stride1_x, const int64_t stride2_x,
+    const int64_t nchannels_x, const int64_t nchannels_y, const int64_t channel_stride_y, queue_ptr stream) {
+
+    const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
+    const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    dpct::has_capability_or_fail(stream->get_device(), {sycl::aspect::fp16});
+
+    stream->parallel_for(
+        sycl::nd_range<3>(block_nums * block_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            mul_mat_vec_nc_f16_f32(vx, y, dst, ncols_x, nrows_x,
+                                   stride0_x, stride1_x, stride2_x, channel_stride_y,
+                                   nchannels_y / nchannels_x, item_ct1);
+        });
 }
 
 
@@ -4159,35 +4202,58 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
                                      ggml_tensor *dst) try {
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
-    GGML_ASSERT(!ggml_is_permuted(src0));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                || src0->type == GGML_TYPE_BF16
+#endif
+    );
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[1] == 1);
+    GGML_ASSERT(src0->ne[3] == 1); // This kernel indexes dimensions 0..2 only.
     GGML_ASSERT(src1->ne[3] == 1);
+    GGML_ASSERT(src0->ne[0] == src1->ne[0]);
+    GGML_ASSERT(src0->ne[2] > 0 && src1->ne[2] % src0->ne[2] == 0);
+    GGML_ASSERT(src1->nb[0] == sizeof(float)); // The activation K dimension is contiguous.
 
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
     const int64_t ne02 = src0->ne[2];
-
-    const int64_t nb01 = src0->nb[1];
-    const int64_t nb02 = src0->nb[2];
-
     const int64_t ne12 = src1->ne[2];
-    const int64_t nb11 = src1->nb[1];
 
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     queue_ptr main_stream = ctx.stream();
 
-    void  * src0_ddq = src0->data;
-    float * src1_ddf = (float *) src1->data;
-    float * dst_ddf  = (float *) dst->data;
+    const void * src0_ddq = src0->data;
+    const float * src1_ddf = (const float *) src1->data;
+    float * dst_ddf = (float *) dst->data;
+    const int64_t channel_stride_y = src1->nb[2] / sizeof(float);
 
-    const int64_t row_stride_x = nb01 / sizeof(sycl::half);
-    const int64_t channel_stride_x = nb02 / sizeof(sycl::half);
-    const int64_t channel_stride_y = nb11 / sizeof(float);
+#ifdef GGML_SYCL_HAS_BF16
+    if (src0->type == GGML_TYPE_BF16) {
+        GGML_ASSERT(src0->nb[0] % sizeof(sycl::ext::oneapi::bfloat16) == 0);
+        GGML_ASSERT(src0->nb[1] % sizeof(sycl::ext::oneapi::bfloat16) == 0);
+        GGML_ASSERT(src0->nb[2] % sizeof(sycl::ext::oneapi::bfloat16) == 0);
+        const int64_t stride0_x = src0->nb[0] / sizeof(sycl::ext::oneapi::bfloat16);
+        const int64_t stride1_x = src0->nb[1] / sizeof(sycl::ext::oneapi::bfloat16);
+        const int64_t stride2_x = src0->nb[2] / sizeof(sycl::ext::oneapi::bfloat16);
+        ggml_mul_mat_vec_nc_bf16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01,
+                                           stride0_x, stride1_x, stride2_x,
+                                           ne02, ne12, channel_stride_y, main_stream);
+        return;
+    }
+#endif
 
-    ggml_mul_mat_vec_nc_f16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01, row_stride_x, ne02, ne12, channel_stride_x,channel_stride_y, main_stream);
+    GGML_ASSERT(src0->nb[0] % sizeof(sycl::half) == 0);
+    GGML_ASSERT(src0->nb[1] % sizeof(sycl::half) == 0);
+    GGML_ASSERT(src0->nb[2] % sizeof(sycl::half) == 0);
+    const int64_t stride0_x = src0->nb[0] / sizeof(sycl::half);
+    const int64_t stride1_x = src0->nb[1] / sizeof(sycl::half);
+    const int64_t stride2_x = src0->nb[2] / sizeof(sycl::half);
+
+    ggml_mul_mat_vec_nc_f16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01,
+                                     stride0_x, stride1_x, stride2_x,
+                                     ne02, ne12, channel_stride_y, main_stream);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -5531,8 +5597,15 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
             // The kernel from the if path is faster for that specific case, but does not support all mul mats.
             ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
         }
-    } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && src1->ne[1] == 1 && src1->ne[3] == 1) {
-        // KQV single-batch
+    } else if (!split && (src0->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                          || src0->type == GGML_TYPE_BF16
+#endif
+                         ) && !ggml_is_contiguous(src0) && !ggml_is_transposed(src0) &&
+                         !ggml_is_transposed(src1) && src1->ne[1] == 1 &&
+                         src0->ne[3] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float)) {
+        // KQV single-batch: stride-aware F16/BF16 GEMV for non-contiguous src0.
+        // Dimension 3 is intentionally excluded: the kernel indexes dimensions 0..2 only.
         ggml_sycl_mul_mat_vec_nc(ctx, src0, src1, dst);
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
         // KQ + KQV multi-batch
