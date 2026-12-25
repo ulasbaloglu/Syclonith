@@ -239,6 +239,11 @@ if (GGML_SYCL_GRAPH)
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_GRAPH)
 endif()
 
+if (GGML_SYCL_DECODE_NORMAL_GRF)
+    message(STATUS "find GGML_SYCL_DECODE_NORMAL_GRF")
+    target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_DECODE_NORMAL_GRF)
+endif()
+
 if (GGML_SYCL_HOST_MEM_FALLBACK)
     message(STATUS "find GGML_SYCL_HOST_MEM_FALLBACK")
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_HOST_MEM_FALLBACK)
