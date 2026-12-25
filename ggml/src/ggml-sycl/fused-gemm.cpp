@@ -1641,13 +1641,8 @@ static void launch(sycl::queue & q, const tile_desc * tiles, const void * src0_b
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-    constexpr int kernel_grf_size = C::BM <= 8 ? 128 : 256;
-#else
-    constexpr int kernel_grf_size = 256;
-#endif
     auto props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::intel::experimental::grf_size<kernel_grf_size>};
+        sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler & h) {
         // SUMMED and RELU_SQR store one 8x8 result per subgroup in A-bank scratch.
         // BM8 needs a larger scratch allocation than its activation tile alone.
@@ -1840,13 +1835,8 @@ static sycl::event launch_swiglu(sycl::queue & q, const tile_desc * tiles,
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-    constexpr int kernel_grf_size = C::BM <= 8 ? 128 : 256;
-#else
-    constexpr int kernel_grf_size = 256;
-#endif
     auto props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::intel::experimental::grf_size<kernel_grf_size>};
+        sycl::ext::intel::experimental::grf_size<256>};
     return q.submit([&](sycl::handler & h) {
         if (dependency != nullptr) h.depends_on(*dependency);
         sycl::local_accessor<T, 1> sa((DOUBLE_BUFFERED ? 2 : 1) * BM * LDA, h),
@@ -2127,13 +2117,8 @@ static sycl::event launch_swiglu_device_offsets(sycl::queue & q,
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-    constexpr int kernel_grf_size = C::BM <= 8 ? 128 : 256;
-#else
-    constexpr int kernel_grf_size = 256;
-#endif
     auto props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::intel::experimental::grf_size<kernel_grf_size>};
+        sycl::ext::intel::experimental::grf_size<256>};
     return q.submit([&](sycl::handler & h) {
         h.depends_on(dependency);
         h.depends_on(tile_prefix_ready);

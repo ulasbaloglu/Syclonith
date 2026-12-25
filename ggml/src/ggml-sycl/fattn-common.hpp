@@ -835,7 +835,7 @@ static void flash_attn_combine_results(const float * __restrict__ VKQ_parts,
 // Carries the sub-group size (and grf_size_automatic when use_large_grf) as
 // kernel properties via get(properties_tag), in place of the
 // reqd_sub_group_size attribute and the deprecated parallel_for overload.
-template <typename KernelFunc, uint32_t Size, bool UseGrf, bool UseNormalGrf>
+template <typename KernelFunc, uint32_t Size, bool UseGrf>
 struct props_kernel {
     KernelFunc kernel;
 
@@ -848,12 +848,6 @@ struct props_kernel {
             return sycl::ext::oneapi::experimental::properties{
                 sycl::ext::intel::experimental::grf_size_automatic,
                 sycl::ext::oneapi::experimental::sub_group_size<Size> };
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-        } else if constexpr (UseNormalGrf) {
-            return sycl::ext::oneapi::experimental::properties{
-                sycl::ext::intel::experimental::grf_size<128>,
-                sycl::ext::oneapi::experimental::sub_group_size<Size> };
-#endif
         } else {
             return sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::sub_group_size<Size> };
@@ -861,7 +855,7 @@ struct props_kernel {
     }
 };
 
-template <fattn_kernel_t fattn_kernel, int warp_size, bool use_large_grf = false, bool use_normal_grf = false>
+template <fattn_kernel_t fattn_kernel, int warp_size, bool use_large_grf = false>
 static void lauch_kernel(
     dpct::dim3 group_range,
     dpct::dim3 local_range,
@@ -921,7 +915,7 @@ static void lauch_kernel(
 
     q->submit([&](sycl::handler &cgh) {
         // grf_size_automatic lets the compiler use the large register file when the kernel needs it. grf_size<256> would say the same but is undefined on devices that do not have it.
-        cgh.parallel_for(rng, props_kernel<decltype(kernel), warp_size, use_large_grf, use_normal_grf>{kernel});
+        cgh.parallel_for(rng, props_kernel<decltype(kernel), warp_size, use_large_grf>{kernel});
     });
 }
 
@@ -1159,25 +1153,14 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
-    const auto launch_kernel = [&](auto normal_grf) {
-        constexpr bool use_normal_grf = decltype(normal_grf)::value;
-        lauch_kernel<fattn_kernel, warp_size, use_large_grf && !use_normal_grf, use_normal_grf>(
-            blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
-            mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
-            !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
-            n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
-            K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
-            mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
-            mask ? mask->nb[3] : 0);
-    };
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-    if (Q->ne[1] <= 2) {
-        launch_kernel(std::true_type{});
-    } else
-#endif
-    {
-        launch_kernel(std::false_type{});
-    }
+    lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
+        blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
+        mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
+        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
+        n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
+        K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
+        mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
+        mask ? mask->nb[3] : 0);
     SYCL_CHECK(0);
 
     if (stream_k) {

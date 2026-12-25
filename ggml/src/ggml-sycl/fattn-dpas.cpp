@@ -217,28 +217,10 @@ struct fa_dpas_grf256_kernel {
     }
 };
 
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-template <typename Kernel>
-struct fa_dpas_grf128_kernel {
-    Kernel kernel;
-
-    void operator()(sycl::nd_item<3> item) const {
-        kernel(item);
-    }
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::sub_group_size<16>,
-            sycl::ext::intel::experimental::grf_size<128>
-        };
-    }
-};
-#endif
-
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
 // raw K blocks, online softmax, O^T += V^T P^T by f16 DPAS. ST: stage K/V tiles in SLM (1: 16-byte, 2: dword loads).
 // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
-template <int D, int NR16, int KG, int TC, int ST, bool LG, bool NG, bool Q8>
+template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
@@ -596,11 +578,6 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
         if constexpr (LG) {
             const fa_dpas_grf256_kernel<decltype(kern)> grf_kern{kern};
             cgh.parallel_for(ndr, grf_kern);
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-        } else if constexpr (NG) {
-            const fa_dpas_grf128_kernel<decltype(kern)> grf_kern{kern};
-            cgh.parallel_for(ndr, grf_kern);
-#endif
         } else {
             cgh.parallel_for(ndr, kern);
         }
@@ -671,14 +648,10 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     dpct::queue_ptr stream = ctx.stream();
     // Larger query tiles have higher register pressure; use the large register
     // file for these launches at long context, where the extra capacity pays off.
-    if (NR16 >= 2 && ne11 >= 4096 && ne01 > 2) {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, false, Q8>(p, nkvh, ne03, stream);
-#if defined(GGML_SYCL_DECODE_NORMAL_GRF)
-    } else if (ne01 <= 2) {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, true, Q8>(p, nkvh, ne03, stream);
-#endif
+    if (NR16 >= 2 && ne11 >= 4096) {
+        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
     } else {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, false, Q8>(p, nkvh, ne03, stream);
+        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
     }
 
     if (nsplit > 1) {
