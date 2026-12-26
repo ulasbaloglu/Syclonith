@@ -7250,6 +7250,55 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+struct test_mul_mat_id_prefill_decode : public test_case {
+    const ggml_type type;
+
+    explicit test_mul_mat_id_prefill_decode(ggml_type type) : type(type) {}
+
+    std::string vars() override { return VARS_TO_STR1(type); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_PREFILL_DECODE"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, type, 256, 32, 4);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * x_prefill = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 130);
+        ggml_set_name(x_prefill, "x_prefill");
+        ggml_tensor * ids_prefill = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 130);
+        ggml_set_name(ids_prefill, "ids_prefill");
+
+        ggml_tensor * x_decode = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 1);
+        ggml_set_name(x_decode, "x_decode");
+        ggml_tensor * ids_decode = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+        ggml_set_name(ids_decode, "ids_decode");
+
+        ggml_tensor * out_prefill = ggml_mul_mat_id(ctx, w, x_prefill, ids_prefill);
+        ggml_tensor * out_decode  = ggml_mul_mat_id(ctx, w, x_decode, ids_decode);
+        return ggml_concat(ctx, out_prefill, out_decode, 2);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            }
+        }
+        ggml_tensor * ids_prefill = ggml_get_tensor(ctx, "ids_prefill");
+        std::vector<int32_t> prefill_ids(2 * 130);
+        for (int r = 0; r < 130; ++r) {
+            prefill_ids[2 * r + 0] = r < 100 ? 0 : 2;
+            prefill_ids[2 * r + 1] = r < 100 ? 1 : 3;
+        }
+        ggml_backend_tensor_set(ids_prefill, prefill_ids.data(), 0, prefill_ids.size() * sizeof(int32_t));
+
+        ggml_tensor * ids_decode = ggml_get_tensor(ctx, "ids_decode");
+        const int32_t decode_ids[2] = { 0, 2 };
+        ggml_backend_tensor_set(ids_decode, decode_ids, 0, sizeof(decode_ids));
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -13092,6 +13141,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));
         }
+    }
+    for (ggml_type type : { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_id_prefill_decode(type));
     }
 
     // gpt-oss issue with Vulkan mmq_id

@@ -5274,7 +5274,7 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
-    if (!should_reorder_tensor(*ctx, dst)) {
+    if (dst == nullptr || dst->src[0] != src0 || !should_reorder_tensor(*ctx, dst)) {
         return;
     }
 
@@ -5362,6 +5362,7 @@ static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggm
                                       int64_t row_diff, int64_t ncols) {
     if (!ggml_sycl_fg_iq_soa_enabled() || !g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder ||
         g_ggml_sycl_prioritize_dmmv || src0 == nullptr || src1 == nullptr || dst == nullptr ||
+        dst->op != GGML_OP_MUL_MAT || dst->src[0] != src0 ||
         !ggml_sycl_is_fused_iq_soa_type(src0->type)) {
         return;
     }
@@ -6847,6 +6848,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     ggml_tensor src1_row = *src1;
     ggml_tensor dst_row = *dst;
 
+    // Isolate per-expert 2D slice metadata so ggml_sycl_mul_mat cannot mutate src0->extra.
+    ggml_tensor_extra_gpu src0_row_extra = {};
+    const auto sync_src0_row_extra = [&]() {
+        if (src0->extra != nullptr) {
+            src0_row_extra = *static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+            src0_row.extra = &src0_row_extra;
+        } else {
+            src0_row.extra = nullptr;
+        }
+    };
+    sync_src0_row_extra();
+
     char *src0_original = (char *)src0->data;
     char *src1_original = (char *)src1->data;
     char *dst_original = (char *)dst->data;
@@ -6866,6 +6879,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     dst_row.ne[3] = 1;
     dst_row.nb[2] = nb1;
     dst_row.nb[3] = nb1;
+    dst_row.src[0] = &src0_row;
+    dst_row.src[1] = &src1_row;
     if (ne12 == 1 && !is_sum) {
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
             for (int64_t id = 0; id < n_ids; id++) {
@@ -7092,6 +7107,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
         }
 
+        if (!grouped) {
+            sync_src0_row_extra();
+        }
         for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
             const int64_t num_src1_rows = expert_row_counts[i02];
 
