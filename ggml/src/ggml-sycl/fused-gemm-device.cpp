@@ -1084,69 +1084,27 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
         constexpr int V = S::VNNI;
-        // One work-group transposes a PTN x PTK (n x k) slice of a tile through SLM: lanes
-        // load along k (coalesced, one route-map lookup per row per k-block), then along n
-        // (coalesced packed stores), instead of scattered per-element row loads.
-        {
-            constexpr int PTN     = 32;
-            constexpr int PTK     = 32;
-            constexpr int PTWG    = 256;
-            constexpr int PSTRIDE = PTK + V;
-            static_assert(S::BN % PTN == 0, "pack tile must divide the GEMM tile width");
-            const int kqs     = (int) K / V;
-            const int nblocks = Npad / PTN;
-            const int kblocks = ((int) K + PTK - 1) / PTK;
-            if (nblocks > 0 && kblocks > 0) {
-                const ggml_sycl_grouped_gemm_rows src1_rows = src1;
-                stream->submit([&](sycl::handler & cgh) {
-                    sycl::local_accessor<typename S::tsb, 1> slm((size_t) PTN * PSTRIDE, cgh);
-                    cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nblocks * kblocks * PTWG),
-                                                       sycl::range<1>(PTWG)),
-                                     [=](sycl::nd_item<1> item) {
-                                         typename S::tsb * sm =
-                                             slm.template get_multi_ptr<sycl::access::decorated::no>().get();
-                                         const int lid = item.get_local_id(0);
-                                         const int gid = item.get_group(0);
-                                         const int cb  = gid / kblocks;
-                                         const int kb  = gid - cb * kblocks;
-                                         const int t   = (cb * PTN) / S::BN;
-                                         const ggml_sycl_grouped_gemm_tile tile = tile_ptr[t];
-                                         const int col0 = cb * PTN - t * S::BN;
+        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int kq = idx / Npad;
+            const int n = idx - (size_t) kq * Npad;
+            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
+            const int row = tile.n0 + n % S::BN;
+            typename S::tsb vals[V] = {};
+            if (row < tile.n1) {
+                const mmid_row_mapping mapping = src1.map[row];
+                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
 #pragma unroll
-                                         for (int base = 0; base < PTN; base += PTWG / PTK) {
-                                             const int nl  = base + lid / PTK;
-                                             const int kl  = lid - (lid / PTK) * PTK;
-                                             const int row = tile.n0 + col0 + nl;
-                                             const int k   = kb * PTK + kl;
-                                             typename S::tsb val{};
-                                             if (row < tile.n1 && k < K) {
-                                                 const mmid_row_mapping mapping = src1_rows.map[row];
-                                                 const float * in = (const float *) (src1_rows.base +
-                                                     (mapping.i1 % src1_rows.ne1) * src1_rows.nb1 +
-                                                     mapping.i2 * src1_rows.nb2);
-                                                 val = E::cvt(in[k]);
-                                             }
-                                             sm[nl * PSTRIDE + kl] = val;
-                                         }
-                                         sycl::group_barrier(item.get_group());
-                                         constexpr int stores = PTN * (PTK / V);
-                                         for (int idx = lid; idx < stores; idx += PTWG) {
-                                             const int nl  = idx & (PTN - 1);
-                                             const int kql = idx / PTN;
-                                             const int n   = cb * PTN + nl;
-                                             const int kq  = kb * (PTK / V) + kql;
-                                             if (kq < kqs) {
-                                                 typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-                                                 for (int v = 0; v < V; ++v) {
-                                                     out[v] = sm[nl * PSTRIDE + kql * V + v];
-                                                 }
-                                             }
-                                         }
-                                     });
-                });
+                for (int v = 0; v < V; ++v) {
+                    vals[v] = E::cvt(in[v]);
+                }
             }
-        }
+            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+#pragma unroll
+            for (int v = 0; v < V; ++v) {
+                out[v] = vals[v];
+            }
+        });
         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
         return fg_visit_type(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);
