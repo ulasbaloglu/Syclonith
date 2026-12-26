@@ -1952,10 +1952,11 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XXS> {
                                      const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
         GGML_UNUSED(d_offset);
-        const uint8_t * base   = static_cast<const uint8_t *>(vbq);
-        const uint8_t * aux8   = base + ibx_offset.first + 8 * iqs;
-        const int * q8_words   = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
-        const uint32_t aux     = *reinterpret_cast<const uint32_t *>(aux8 + 4);
+        const uint8_t *  base     = static_cast<const uint8_t *>(vbq);
+        const uint8_t *  aux8     = base + ibx_offset.first + 8 * iqs;
+        const uint16_t * q2       = reinterpret_cast<const uint16_t *>(aux8);
+        const int *      q8_words = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+        const uint32_t   aux      = (uint32_t) q2[2] | ((uint32_t) q2[3] << 16);
 
         // Decode the four codebook/sign groups as before, but give every DP4A
         // its own accumulator.  The integer partial sums are exact and remain

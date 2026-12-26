@@ -1077,12 +1077,31 @@ static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb *
     });
 }
 
+// The ESIMD grouped GEMM (fused-gemm-esimd.cpp) stands in for the 8 x SG x 16 f16/bf16
+// combination: its B is packed exactly as grouped_gemm_pack_b packs it.
+template <typename S> static constexpr bool fg_esimd_combo() {
+    return S::TM == 8 && S::TN == S::SG && S::TK == 16 && (S::SG == 16 || S::SG == 8) &&
+           std::is_same_v<typename S::ta, typename S::tb> &&
+           (std::is_same_v<typename S::ta, fg_half> || std::is_same_v<typename S::ta, fg_bf16>);
+}
+
 // grouped: work-group (t, mt) is tile t of the schedule; its B columns sit at t * BN
 template <typename S, typename block_q_t, bool reordered>
 static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t expert_stride,
                                         const ggml_sycl_gg_tile * tiles_ptr, const typename S::tsb * packed, float * dst,
                                         const int M, const int Npad, const int K, const int64_t n_tiles,
                                         const int64_t groups_m, dpct::queue_ptr stream) {
+    if constexpr (fg_esimd_combo<S>() && ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+        // the register-operand ESIMD kernel, either weight layout; it declines shapes or
+        // alignments it does not take and the joint_matrix kernel below runs instead
+        const ggml_sycl_grouped_gemm_rows dst_rows{};
+        if (ggml_sycl_grouped_gemm_esimd_enabled() &&
+            ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(src0_dd, expert_stride, tiles_ptr, packed,
+                                                                            dst, M, Npad, K, dst_rows, reordered,
+                                                                            n_tiles, stream)) {
+            return;
+        }
+    }
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
@@ -1171,6 +1190,42 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
         default:                return false;
     }
+}
+
+// Move a grouped call whose weight the ESIMD kernel covers to that kernel's combination
+// (8 x SG x 16, same operand type and sub-group size), whatever GGML_SYCL_XMX_GATHER_SHAPES
+// allows: the shape bits choose among joint_matrix tiles. A call the ESIMD kernel then
+// declines runs that combination's joint_matrix kernel.
+static int fg_esimd_remap(dpct::queue_ptr stream, int combo, ggml_type src0_type, bool reordered) {
+    if (combo < 0 || !ggml_sycl_grouped_gemm_esimd_enabled()) {
+        return combo;
+    }
+    bool covered = false;
+    fg_visit_type(src0_type, reordered, [&](auto tag) {
+        covered = ggml_sycl_grouped_gemm_esimd_has<typename decltype(tag)::type>;
+    });
+    if (!covered) {
+        return combo;
+    }
+    int target = -1;
+    fg_visit_combo(combo, [&](auto s) {
+        using S = decltype(s);
+        if constexpr (std::is_same_v<typename S::ta, typename S::tb> &&
+                      (std::is_same_v<typename S::ta, fg_half> || std::is_same_v<typename S::ta, fg_bf16>)) {
+            for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
+                fg_visit_combo(idx, [&](auto t) {
+                    using U = decltype(t);
+                    if constexpr (fg_esimd_combo<U>() && U::SG == S::SG && std::is_same_v<typename U::ta, typename S::ta>) {
+                        target = idx;
+                    }
+                });
+            }
+        }
+    });
+    if (target < 0 || target == combo || !(fg_device_combos(stream->get_device()) & (1 << target))) {
+        return combo;
+    }
+    return target;
 }
 
 template <typename S>
@@ -1359,13 +1414,12 @@ bool ggml_sycl_bf16_hc_dpas_matvec(const void * weights, const float * x, float 
     return false;
 }
 
-bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
-                                  ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N,
-                                  int64_t K, int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    // every BN columns dequantize A again, so wide N is left to the library GEMM
+bool ggml_sycl_fused_dequant_gemm_supported(ggml_type src0_type, bool src0_reordered, ggml_type src1_type,
+                                            int32_t src1_prec, int64_t M, int64_t N, int64_t K, int64_t ldd,
+                                            dpct::queue_ptr stream) {
     bool plain_ok = false;
     fg_visit_type(src0_type, false, [&](auto tag) { plain_ok = fg_plain_ok<typename decltype(tag)::type>(); });
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+    if (!stream || g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok ||
         !fg_visit_type(src0_type, src0_reordered, [](auto) {})) {
         return false;
@@ -1374,6 +1428,16 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
         return false;
     }
     if (!ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
+        return false;
+    }
+    return fg_pick_combo(stream, src1_type, src1_prec) >= 0;
+}
+
+bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                                  ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N,
+                                  int64_t K, int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    // every BN columns dequantize A again, so wide N is left to the library GEMM
+    if (!ggml_sycl_fused_dequant_gemm_supported(src0_type, src0_reordered, src1_type, src1_prec, M, N, K, ldd, stream)) {
         return false;
     }
     const int combo = fg_pick_combo(stream, src1_type, src1_prec);
@@ -3747,7 +3811,7 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
     if (!ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, n_active)) {
         return false;
     }
-    const int combo = fg_pick_combo(stream, GGML_TYPE_F32, src1_prec);
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     if (combo < 0) {
         return false;
     }

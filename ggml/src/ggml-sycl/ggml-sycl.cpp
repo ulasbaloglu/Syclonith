@@ -5274,11 +5274,11 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
-    if (!should_reorder_tensor(*ctx, dst)) {
+    if (dst == nullptr || dst->src[0] != src0 || !should_reorder_tensor(*ctx, dst)) {
         return;
     }
 
-    if (src0->type == GGML_TYPE_IQ2_XXS && ((uintptr_t) src0->data % 4 != 0)) {
+    if (src0->type == GGML_TYPE_IQ2_XXS && ((uintptr_t) src0->data % sizeof(ggml_half) != 0)) {
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
@@ -5327,9 +5327,9 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
-    // IQ2_XXS reordered DP4A reads its packed sign/scale word as a 32-bit value.
-    // Expert slices with an odd number of 66-byte blocks alternate 2-byte alignment.
-    if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
+    // Reordered IQ2_XXS readers load packed sign/scale words as 16-bit pairs.
+    if (src0->type == GGML_TYPE_IQ2_XXS &&
+        (src0->nb[2] % sizeof(ggml_half) != 0 || (uintptr_t) src0->data % sizeof(ggml_half) != 0)) {
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
@@ -5362,6 +5362,7 @@ static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggm
                                       int64_t row_diff, int64_t ncols) {
     if (!ggml_sycl_fg_iq_soa_enabled() || !g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder ||
         g_ggml_sycl_prioritize_dmmv || src0 == nullptr || src1 == nullptr || dst == nullptr ||
+        dst->op != GGML_OP_MUL_MAT || dst->src[0] != src0 ||
         !ggml_sycl_is_fused_iq_soa_type(src0->type)) {
         return;
     }
@@ -5381,8 +5382,8 @@ static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggm
         !ggml_sycl_supports_reorder_mmvq(src0->type)) {
         return;
     }
-    // IQ2_XXS's reordered decoder reads each packed sign/scale dword as a 32-bit word.
-    if (src0->type == GGML_TYPE_IQ2_XXS && (uintptr_t) src0->data % 4 != 0) {
+    // Reordered IQ2_XXS readers load packed sign/scale words as 16-bit pairs.
+    if (src0->type == GGML_TYPE_IQ2_XXS && (uintptr_t) src0->data % sizeof(ggml_half) != 0) {
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
@@ -5403,7 +5404,8 @@ static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggm
 // split buffers, non-F32 activations and every unsupported shape retain Syclonith's
 // existing dispatch unchanged.
 static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_context & ctx,
-                                                         const ggml_tensor * dst) {
+                                                         const ggml_tensor * dst,
+                                                         bool allow_reorder = true) {
 #if defined(__INTEL_LLVM_COMPILER)
     if (dst == nullptr || dst->op != GGML_OP_MUL_MAT_ID || ggml_mul_mat_id_is_sum(dst) ||
         (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) == 0) {
@@ -5433,7 +5435,9 @@ static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_contex
 
     // Match the upstream path's SoA preference. The reorder is a representation-only
     // transform; GGUF tensor contents and model weights remain unchanged.
-    opt_for_reorder_id(&ctx, src0);
+    if (allow_reorder) {
+        opt_for_reorder_id(&ctx, src0);
+    }
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const bool reordered = extra != nullptr && extra->optimized_feature.reorder;
     return ggml_sycl_grouped_dequant_gemm_device_supported(
@@ -5442,6 +5446,7 @@ static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_contex
 #else
     GGML_UNUSED(ctx);
     GGML_UNUSED(dst);
+    GGML_UNUSED(allow_reorder);
     return false;
 #endif
 }
@@ -6843,6 +6848,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     ggml_tensor src1_row = *src1;
     ggml_tensor dst_row = *dst;
 
+    // Isolate per-expert 2D slice metadata so ggml_sycl_mul_mat cannot mutate src0->extra.
+    ggml_tensor_extra_gpu src0_row_extra = {};
+    const auto sync_src0_row_extra = [&]() {
+        if (src0->extra != nullptr) {
+            src0_row_extra = *static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+            src0_row.extra = &src0_row_extra;
+        } else {
+            src0_row.extra = nullptr;
+        }
+    };
+    sync_src0_row_extra();
+
     char *src0_original = (char *)src0->data;
     char *src1_original = (char *)src1->data;
     char *dst_original = (char *)dst->data;
@@ -6862,6 +6879,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     dst_row.ne[3] = 1;
     dst_row.nb[2] = nb1;
     dst_row.nb[3] = nb1;
+    dst_row.src[0] = &src0_row;
+    dst_row.src[1] = &src1_row;
     if (ne12 == 1 && !is_sum) {
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
             for (int64_t id = 0; id < n_ids; id++) {
@@ -7088,6 +7107,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
         }
 
+        if (!grouped) {
+            sync_src0_row_extra();
+        }
         for (int64_t i02 = 0; i02 < n_as && !grouped; i02++) {
             const int64_t num_src1_rows = expert_row_counts[i02];
 
@@ -7689,7 +7711,8 @@ static bool ggml_sycl_match_separate_mmid_swiglu(const ggml_cgraph * cgraph, int
 // latter remains available whenever either projection is unsupported by the new path.
 static bool ggml_sycl_mmid_swiglu_device_sched_eligible(ggml_backend_sycl_context & ctx,
                                                          const ggml_cgraph * cgraph,
-                                                         int node_idx) {
+                                                         int node_idx,
+                                                         bool allow_reorder = true) {
 #if defined(__INTEL_LLVM_COMPILER)
     if ((g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) == 0) return false;
     ggml_tensor * gate = nullptr;
@@ -7697,16 +7720,17 @@ static bool ggml_sycl_mmid_swiglu_device_sched_eligible(ggml_backend_sycl_contex
     ggml_tensor * glu = nullptr;
     int last_idx = node_idx;
     if (ggml_sycl_match_separate_mmid_swiglu(cgraph, node_idx, &gate, &up, &glu, &last_idx)) {
-        return ggml_sycl_mul_mat_id_device_sched_supported(ctx, gate) &&
-               ggml_sycl_mul_mat_id_device_sched_supported(ctx, up);
+        return ggml_sycl_mul_mat_id_device_sched_supported(ctx, gate, allow_reorder) &&
+               ggml_sycl_mul_mat_id_device_sched_supported(ctx, up, allow_reorder);
     }
     if (ggml_sycl_match_mmid_swiglu(cgraph, node_idx, &glu, &last_idx)) {
-        return ggml_sycl_mul_mat_id_device_sched_supported(ctx, cgraph->nodes[node_idx]);
+        return ggml_sycl_mul_mat_id_device_sched_supported(ctx, cgraph->nodes[node_idx], allow_reorder);
     }
 #else
     GGML_UNUSED(ctx);
     GGML_UNUSED(cgraph);
     GGML_UNUSED(node_idx);
+    GGML_UNUSED(allow_reorder);
 #endif
     return false;
 }
@@ -9698,12 +9722,13 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
 
 // Reports if ggml_sycl_mul_mat() gives this node to oneDNN. oneDNN chains the submission on events
 // made before recording started, which SYCL graphs do not allow.
-static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
+static bool mul_mat_uses_onednn(ggml_backend_sycl_context * ctx, ggml_tensor * dst) {
 #if GGML_SYCL_DNNL
     if (!g_ggml_sycl_enable_dnn) {
         return false;
     }
 
+    const int device = ctx->device;
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
 
@@ -9742,6 +9767,16 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
         return true;
     }
 #endif
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) &&
+        !ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const bool src0_reordered = extra != nullptr && extra->optimized_feature.reorder;
+        if (ggml_sycl_fused_dequant_gemm_supported(src0->type, src0_reordered, src1->type,
+                                                   ggml_sycl_src1_prec(dst), src0->ne[1], src1->ne[1],
+                                                   src1->ne[0], dst->ne[0], ctx->stream())) {
+            return false;
+        }
+    }
 #ifdef GGML_SYCL_F16
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && ggml_is_contiguous(src0) &&
         dst->op_params[0] == GGML_PREC_DEFAULT) {
@@ -9752,7 +9787,7 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
     return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS && ggml_sycl_dnnl_has_optimized_gemm(device);
 #else
-    GGML_UNUSED(device);
+    GGML_UNUSED(ctx);
     GGML_UNUSED(dst);
     return false;
 #endif
@@ -9778,12 +9813,20 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         switch (node_op) {
             default:
                 break;
+            case GGML_OP_SET_ROWS:
+                if (ggml_sycl_set_rows_needs_sync(node)) {
+                    GGML_LOG_DEBUG("%s: disabling SYCL graphs due to host wait in %s (%s)\n", __func__,
+                                   ggml_op_name(node_op), ggml_type_name(node->type));
+                    return false;
+                }
+                break;
             case GGML_OP_MUL_MAT_ID:
                 // The ordinary fused prefill fallback still performs host-side boundary readback
                 // and descriptor uploads. The device-offset path is graph-safe only for
                 // separate gate/up nodes with graph-owned scratch and with all host-validation
                 // waits disabled. Single-token decode remains on the normal graph path.
-                if (ggml_sycl_moe_swiglu_xmxg_enabled()) {
+                if (!ggml_sycl_mmid_swiglu_device_sched_eligible(*ctx, cgraph, i, /*allow_reorder=*/ false) &&
+                    ggml_sycl_moe_swiglu_xmxg_enabled()) {
                     ggml_tensor * gate_mmid = nullptr;
                     ggml_tensor * up_mmid = nullptr;
                     ggml_tensor * fused_glu = nullptr;
@@ -9814,6 +9857,11 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                             __func__, node->name, (long long) fusion_activation->ne[2], reason);
                         return false;
                     }
+                }
+
+                if (g_ggml_sycl_use_async_mem_op &&
+                    ggml_sycl_mul_mat_id_device_sched_supported(*ctx, node, /*allow_reorder=*/ false)) {
+                    break;
                 }
 
                 // The ordinary ggml_sycl_mul_mat_id() fallback path can also require a blocking
@@ -9851,7 +9899,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                     return false;
                 }
 #ifndef GGML_SYCL_GRAPH_DNNL_SUPPORTED
-                if (mul_mat_uses_onednn(ctx->device, node)) {
+                if (mul_mat_uses_onednn(ctx, node)) {
                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to %s using oneDNN\n", __func__,
                                    ggml_op_name(node_op));
                     return false;

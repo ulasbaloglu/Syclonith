@@ -219,7 +219,7 @@ if (GGML_SYCL_TARGET STREQUAL "INTEL")
     if (NOT GGML_SYCL_DEVICE_ARCH)
         target_link_options(ggml-sycl PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required)
     else()
-        message(STATUS "Skipping -ze-intel-greater-than-4GB-buffer-required for spir64_gen AOT")
+        message(STATUS "Deferring >4GB buffer option to spir64_gen AOT -options")
     endif()
 
     # Link against Intel oneMKL
@@ -249,8 +249,12 @@ if (GGML_SYCL_DEVICE_ARCH)
     # oneAPI 2026.2 AOT otherwise may ignore the ESIMD per-kernel GRF request,
     # leaving the new grouped GEMM with too few registers and much lower throughput.
     # Keep the >4GB device-buffer requirement in the same ocloc -options payload.
+    set(_ggml_sycl_aot_ocloc_options "-doubleGRF")
+    if (GGML_SYCL_AOT_4GB_BUFFERS)
+        string(APPEND _ggml_sycl_aot_ocloc_options " -cl-intel-greater-than-4GB-buffer-required")
+    endif()
     set(_ggml_sycl_aot_backend_options
-        "-device ${GGML_SYCL_DEVICE_ARCH} -options '-doubleGRF'")
+        "-device ${GGML_SYCL_DEVICE_ARCH} -options '${_ggml_sycl_aot_ocloc_options}'")
     target_compile_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen
