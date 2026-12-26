@@ -368,12 +368,13 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
     }
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<tsb_t, 1> slm((size_t) PTN * PSTRIDE, cgh);
-        cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(nblocks, kblocks), sycl::range<2>(1, PTWG)),
-                         [=](sycl::nd_item<2> item) {
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nblocks * kblocks * PTWG), sycl::range<1>(PTWG)),
+                         [=](sycl::nd_item<1> item) {
                              tsb_t *       sm  = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
-                             const int     lid = item.get_local_linear_id();
-                             const int     cb  = item.get_group(0);
-                             const int     kb  = item.get_group(1);
+                             const int     lid = item.get_local_id(0);
+                             const int     gid = item.get_group(0);
+                             const int     cb  = gid / kblocks;
+                             const int     kb  = gid - cb * kblocks;
 #pragma unroll
                              for (int base = 0; base < PTN; base += PTWG / PTK) {
                                  const int nl = base + lid / PTK;
@@ -1171,12 +1172,13 @@ static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const
     }
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<tsb_t, 1> slm((size_t) PTN * PSTRIDE, cgh);
-        cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(nblocks, kblocks), sycl::range<2>(1, PTWG)),
-                         [=](sycl::nd_item<2> item) {
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nblocks * kblocks * PTWG), sycl::range<1>(PTWG)),
+                         [=](sycl::nd_item<1> item) {
                              tsb_t *       sm  = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
-                             const int     lid = item.get_local_linear_id();
-                             const int     cb  = item.get_group(0);
-                             const int     kb  = item.get_group(1);
+                             const int     lid = item.get_local_id(0);
+                             const int     gid = item.get_group(0);
+                             const int     cb  = gid / kblocks;
+                             const int     kb  = gid - cb * kblocks;
                              const int     t   = (cb * PTN) / S::BN;
                              const ggml_sycl_gg_tile tile = tiles[t];
                              const int     col0 = cb * PTN - t * S::BN;

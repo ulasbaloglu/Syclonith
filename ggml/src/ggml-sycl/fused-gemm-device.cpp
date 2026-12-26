@@ -1100,13 +1100,15 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
                 const ggml_sycl_grouped_gemm_rows src1_rows = src1;
                 stream->submit([&](sycl::handler & cgh) {
                     sycl::local_accessor<typename S::tsb, 1> slm((size_t) PTN * PSTRIDE, cgh);
-                    cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(nblocks, kblocks), sycl::range<2>(1, PTWG)),
-                                     [=](sycl::nd_item<2> item) {
+                    cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nblocks * kblocks * PTWG),
+                                                       sycl::range<1>(PTWG)),
+                                     [=](sycl::nd_item<1> item) {
                                          typename S::tsb * sm =
                                              slm.template get_multi_ptr<sycl::access::decorated::no>().get();
-                                         const int lid = item.get_local_linear_id();
-                                         const int cb  = item.get_group(0);
-                                         const int kb  = item.get_group(1);
+                                         const int lid = item.get_local_id(0);
+                                         const int gid = item.get_group(0);
+                                         const int cb  = gid / kblocks;
+                                         const int kb  = gid - cb * kblocks;
                                          const int t   = (cb * PTN) / S::BN;
                                          const ggml_sycl_grouped_gemm_tile tile = tile_ptr[t];
                                          const int col0 = cb * PTN - t * S::BN;
