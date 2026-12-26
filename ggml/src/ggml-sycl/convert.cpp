@@ -436,8 +436,9 @@ static void dequantize_row_iq3_xxs_sycl_reorder(const void * vx, dst_t * y, cons
     stream->parallel_for(
         sycl::nd_range<3>(sycl::range<3>(1, 1, nb) * sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32)),
         [=](sycl::nd_item<3> item_ct1) {
+            const int64_t i = item_ct1.get_group(2);
             dequantize_block_iq3_xxs_reorder(
-                vx, y, item_ct1, nb, iq3xxs_grid, ksigns_iq2xs, kmask_iq2xs);
+                vx, y + i * QK_K, i, item_ct1, nb, iq3xxs_grid, ksigns_iq2xs, kmask_iq2xs);
         });
 }
 
@@ -448,25 +449,34 @@ static void dequantize_row_layout_reorder_sycl(const void * vx, dst_t * y, const
     const int64_t nb = k / QK_K;
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
     stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb * 32), sycl::range<3>(1, 1, 32)),
-                         [=](sycl::nd_item<3> item_ct1) { block(vx, y, item_ct1, nb); });
+                         [=](sycl::nd_item<3> item_ct1) {
+                             const int64_t i = item_ct1.get_group(2);
+                             block(vx, y + i * QK_K, i, item_ct1, nb);
+                         });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_xxs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, const sycl::nd_item<3> & it,
-                                                            int64_t nb) { dequantize_block_iq2_xxs_reorder(x, yy, it, nb); });
+    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, int64_t i,
+                                                            const sycl::nd_item<3> & it, int64_t nb) {
+        dequantize_block_iq2_xxs_reorder(x, yy, i, it, nb);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_xs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, const sycl::nd_item<3> & it,
-                                                            int64_t nb) { dequantize_block_iq2_xs_reorder(x, yy, it, nb); });
+    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, int64_t i,
+                                                            const sycl::nd_item<3> & it, int64_t nb) {
+        dequantize_block_iq2_xs_reorder(x, yy, i, it, nb);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_s_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, const sycl::nd_item<3> & it,
-                                                            int64_t nb) { dequantize_block_iq2_s_reorder(x, yy, it, nb); });
+    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, int64_t i,
+                                                            const sycl::nd_item<3> & it, int64_t nb) {
+        dequantize_block_iq2_s_reorder(x, yy, i, it, nb);
+    });
 }
 
 
@@ -498,7 +508,8 @@ static void dequantize_row_iq3_s_sycl_reorder(const void * vx, dst_t * y, const 
     stream->parallel_for(
         sycl::nd_range<3>(sycl::range<3>(1, 1, nb) * sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32)),
         [=](sycl::nd_item<3> item_ct1) {
-            dequantize_block_iq3_s_reorder(vx, y, item_ct1, nb, kmask_iq2xs, iq3s_grid);
+            const int64_t i = item_ct1.get_group(2);
+            dequantize_block_iq3_s_reorder(vx, y + i * QK_K, i, item_ct1, nb, kmask_iq2xs, iq3s_grid);
         });
 }
 

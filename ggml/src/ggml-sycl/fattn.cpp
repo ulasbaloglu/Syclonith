@@ -319,24 +319,45 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+struct ggml_sycl_fattn_normalized_view {
+    ggml_tensor dst;
+    ggml_tensor k;
+    ggml_tensor v;
+
+    ggml_sycl_fattn_normalized_view(const ggml_sycl_fattn_normalized_view &) = delete;
+    ggml_sycl_fattn_normalized_view & operator=(const ggml_sycl_fattn_normalized_view &) = delete;
+
+    explicit ggml_sycl_fattn_normalized_view(const ggml_tensor * orig) : dst(*orig) {
+        const ggml_tensor * Q = orig->src[0];
+        if (orig->src[1]) {
+            k = *orig->src[1];
+            if (Q && k.ne[0] != Q->ne[0] && Q->ne[0] > 0 && k.ne[0] % Q->ne[0] == 0) {
+                const int64_t d = Q->ne[0];
+                k.ne[2] = (k.ne[0] * k.ne[2]) / d;
+                k.ne[0] = d;
+            }
+            dst.src[1] = &k;
+        }
+        if (orig->src[2]) {
+            v = *orig->src[2];
+            if (Q && v.ne[0] != Q->ne[0] && Q->ne[0] > 0 && v.ne[0] % Q->ne[0] == 0) {
+                const int64_t d = Q->ne[0];
+                v.ne[2] = (v.ne[0] * v.ne[2]) / d;
+                v.ne[0] = d;
+            }
+            if (orig->src[1] && v.view_src == orig->src[1]) {
+                v.view_src = &k;
+            }
+            dst.src[2] = &v;
+        }
+    }
+};
+
+void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * orig_dst) {
     ggml_sycl_set_device(ctx.device);
 
-    ggml_tensor * Q = dst->src[0];
-    ggml_tensor * K = dst->src[1];
-    ggml_tensor * V = dst->src[2];
-    if (K && Q && K->ne[0] != Q->ne[0] && Q->ne[0] > 0 && K->ne[0] % Q->ne[0] == 0) {
-        const int64_t d = Q->ne[0];
-        const int64_t n_heads = (K->ne[0] * K->ne[2]) / d;
-        K->ne[0] = d;
-        K->ne[2] = n_heads;
-    }
-    if (V && Q && V->ne[0] != Q->ne[0] && Q->ne[0] > 0 && V->ne[0] % Q->ne[0] == 0) {
-        const int64_t d = Q->ne[0];
-        const int64_t n_heads = (V->ne[0] * V->ne[2]) / d;
-        V->ne[0] = d;
-        V->ne[2] = n_heads;
-    }
+    ggml_sycl_fattn_normalized_view norm(orig_dst);
+    ggml_tensor * dst = &norm.dst;
 
     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here
     if (ggml_sycl_flash_attn_ext_sparse(ctx, dst)) {
@@ -447,15 +468,18 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
-    return ggml_sycl_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+    ggml_sycl_fattn_normalized_view norm(dst);
+    return ggml_sycl_get_best_fattn_kernel(device, &norm.dst) != BEST_FATTN_KERNEL_NONE;
 }
 
 bool ggml_sycl_flash_attn_ext_needs_sync(int device, const ggml_tensor * dst) {
-    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_MKL;
+    ggml_sycl_fattn_normalized_view norm(dst);
+    return ggml_sycl_get_best_fattn_kernel(device, &norm.dst) == BEST_FATTN_KERNEL_MKL;
 }
 
 bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst) {
-    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_ONEDNN;
+    ggml_sycl_fattn_normalized_view norm(dst);
+    return ggml_sycl_get_best_fattn_kernel(device, &norm.dst) == BEST_FATTN_KERNEL_ONEDNN;
 }
 
 static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, size_t n_halves) {
@@ -468,18 +492,20 @@ static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, s
     return block;
 }
 
-ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * orig_dst) {
     ggml_sycl_fattn_extra extra;
 
-    extra.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+    extra.end = (uintptr_t) orig_dst->data + ggml_nbytes(orig_dst);
 
-    if (dst->op != GGML_OP_FLASH_ATTN_EXT) {
+    if (orig_dst->op != GGML_OP_FLASH_ATTN_EXT) {
         return extra;
     }
 
-    const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
+    ggml_sycl_fattn_normalized_view norm(orig_dst);
+    const ggml_tensor * dst = &norm.dst;
+    const ggml_tensor * Q   = dst->src[0];
+    const ggml_tensor * K   = dst->src[1];
+    const ggml_tensor * V   = dst->src[2];
     if (!Q || !K || !V) {
         return extra;
     }

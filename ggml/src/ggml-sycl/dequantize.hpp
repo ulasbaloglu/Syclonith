@@ -1515,17 +1515,17 @@ static __dpct_inline__ const uint8_t * dequantize_field(const void * vx, const i
 }
 
 template <typename dst_t>
-static void dequantize_block_iq2_xxs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy,
+static void dequantize_block_iq2_xxs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                              const sycl::nd_item<3> & item_ct1, const int64_t nb) {
-    using L                = ggml_sycl_layout<block_iq2_xxs>;
-    const int64_t   i      = item_ct1.get_group(2);
-    const int64_t   il     = item_ct1.get_local_id(2) / 8;
-    const int64_t   ib     = item_ct1.get_local_id(2) % 8;
-    dst_t *         y      = yy + i * QK_K + 32 * ib + 8 * il;
-    const uint8_t * aux8   = dequantize_field<block_iq2_xxs, L::QS>(vx, i, nb) + 8 * ib;
-    const uint8_t * grid   = (const uint8_t *) (iq2xxs_grid + aux8[il]);
-    const uint32_t  aux32  = *(const uint32_t *) (aux8 + 4);
-    const float     d      = (float) *(const ggml_half *) dequantize_field<block_iq2_xxs, L::D>(vx, i, nb) *
+    using L                 = ggml_sycl_layout<block_iq2_xxs>;
+    const int64_t    il     = item_ct1.get_local_id(2) / 8;
+    const int64_t    ib     = item_ct1.get_local_id(2) % 8;
+    dst_t *          y      = yy + 32 * ib + 8 * il;
+    const uint8_t *  aux8   = dequantize_field<block_iq2_xxs, L::QS>(vx, i, nb) + 8 * ib;
+    const uint16_t * q2     = reinterpret_cast<const uint16_t *>(aux8);
+    const uint8_t *  grid   = (const uint8_t *) (iq2xxs_grid + aux8[il]);
+    const uint32_t   aux32  = (uint32_t) q2[2] | ((uint32_t) q2[3] << 16);
+    const float      d      = (float) *(const ggml_half *) dequantize_field<block_iq2_xxs, L::D>(vx, i, nb) *
                     (0.5f + (aux32 >> 28)) * 0.25f;
     const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * il) & 127];
 #pragma unroll
@@ -1535,13 +1535,12 @@ static void dequantize_block_iq2_xxs_reorder(const void * __restrict__ vx, dst_t
 }
 
 template <typename dst_t>
-static void dequantize_block_iq2_xs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy,
+static void dequantize_block_iq2_xs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                             const sycl::nd_item<3> & item_ct1, const int64_t nb) {
     using L                 = ggml_sycl_layout<block_iq2_xs>;
-    const int64_t    i      = item_ct1.get_group(2);
     const int64_t    il     = item_ct1.get_local_id(2) / 8;
     const int64_t    ib     = item_ct1.get_local_id(2) % 8;
-    dst_t *          y      = yy + i * QK_K + 32 * ib + 8 * il;
+    dst_t *          y      = yy + 32 * ib + 8 * il;
     const uint16_t * q2     = (const uint16_t *) dequantize_field<block_iq2_xs, L::QS>(vx, i, nb) + 4 * ib;
     const uint8_t *  grid   = (const uint8_t *) (iq2xs_grid + (q2[il] & 511));
     const uint8_t    sc     = dequantize_field<block_iq2_xs, L::SC>(vx, i, nb)[ib];
@@ -1555,13 +1554,12 @@ static void dequantize_block_iq2_xs_reorder(const void * __restrict__ vx, dst_t 
 }
 
 template <typename dst_t>
-static void dequantize_block_iq2_s_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy,
+static void dequantize_block_iq2_s_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                            const sycl::nd_item<3> & item_ct1, const int64_t nb) {
     using L                = ggml_sycl_layout<block_iq2_s>;
-    const int64_t   i      = item_ct1.get_group(2);
     const int64_t   il     = item_ct1.get_local_id(2) / 8;
     const int64_t   ib     = item_ct1.get_local_id(2) % 8;
-    dst_t *         y      = yy + i * QK_K + 32 * ib + 8 * il;
+    dst_t *         y      = yy + 32 * ib + 8 * il;
     const uint8_t * qs     = dequantize_field<block_iq2_s, L::QS>(vx, i, nb);
     const int       qh     = dequantize_field<block_iq2_s, L::QH>(vx, i, nb)[ib];
     const uint8_t   sc     = dequantize_field<block_iq2_s, L::SC>(vx, i, nb)[ib];
@@ -1576,12 +1574,11 @@ static void dequantize_block_iq2_s_reorder(const void * __restrict__ vx, dst_t *
 }
 
 template<typename dst_t>
-static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy,
+static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                              const sycl::nd_item<3> & item_ct1, const int64_t nb,
                                              const uint32_t * iq3xxs_grid,
                                              const uint8_t * ksigns_iq2xs,
                                              const uint8_t * kmask_iq2xs) {
-    const int64_t i   = item_ct1.get_group(2);
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
     const int64_t il = tid / 8;
@@ -1596,7 +1593,7 @@ static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t
     const uint32_t aux32 = gas[0] | (gas[1] << 16);
     const float dl = (float) d[i] * (0.5f + (aux32 >> 28)) * 0.5f;
     const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
-    dst_t * y = yy + i * QK_K + 32 * ib + 8 * il;
+    dst_t * y = yy + 32 * ib + 8 * il;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         y[j+0] = dl * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
@@ -1605,6 +1602,7 @@ static void dequantize_block_iq3_xxs_reorder(const void * __restrict__ vx, dst_t
 #else
     GGML_UNUSED(vx);
     GGML_UNUSED(yy);
+    GGML_UNUSED(i);
     GGML_UNUSED(item_ct1);
     GGML_UNUSED(nb);
     GGML_UNUSED(iq3xxs_grid);
@@ -1646,10 +1644,9 @@ dequantize_block_iq3_s(const void *__restrict__ vx, dst_t *__restrict__ yy,
 
 template <typename dst_t>
 __dpct_inline__ static void
-dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy,
+dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t i,
                                const sycl::nd_item<3> & item_ct1, const int64_t nb,
                                const uint8_t * kmask_iq2xs, const uint32_t * iq3s_grid) {
-    const int64_t i   = item_ct1.get_group(2);
     const int64_t tid = item_ct1.get_local_id(2);
 #if QK_K == 256
     const int64_t il = tid / 8;
@@ -1669,7 +1666,7 @@ dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict_
         iq3s_grid + (qs_ib[2*il+1] | ((qh[ib] << (7 - 2*il)) & 256)));
     const float dl = (float) d * (1 + 2 * ((scales[ib/2] >> (4 * (ib%2))) & 0xf));
     const uint8_t signs = signs_base[4 * ib + il];
-    dst_t * y = yy + i * QK_K + 32 * ib + 8 * il;
+    dst_t * y = yy + 32 * ib + 8 * il;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         y[j+0] = dl * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f);
@@ -1678,6 +1675,7 @@ dequantize_block_iq3_s_reorder(const void * __restrict__ vx, dst_t * __restrict_
 #else
     GGML_UNUSED(vx);
     GGML_UNUSED(yy);
+    GGML_UNUSED(i);
     GGML_UNUSED(item_ct1);
     GGML_UNUSED(nb);
     GGML_UNUSED(kmask_iq2xs);

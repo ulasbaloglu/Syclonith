@@ -2318,7 +2318,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q4_0_q8_1_sycl\n");
                     mul_mat_vec_q4_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2332,7 +2332,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_q4_1_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2345,7 +2345,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_q5_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2358,7 +2358,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_q5_1_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2385,7 +2385,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q8_0_q8_1_sycl\n");
                     mul_mat_vec_q8_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2399,7 +2399,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q1_0_q8_1_sycl\n");
                     mul_mat_vec_q1_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2413,7 +2413,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q2_0_q8_1_sycl\n");
                     mul_mat_vec_q2_0_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2441,7 +2441,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q2_K_q8_1_sycl\n");
                     mul_mat_vec_q2_K_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2469,7 +2469,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q3_K_q8_1_sycl\n");
                     mul_mat_vec_q3_K_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2497,7 +2497,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q4_K_q8_1_sycl\n");
                     mul_mat_vec_q4_K_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2525,7 +2525,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q5_K_q8_1_sycl\n");
                     mul_mat_vec_q5_K_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2553,7 +2553,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     GGML_SYCL_DEBUG("Calling mul_mat_vec_q6_k_q8_1_sycl\n");
                     mul_mat_vec_q6_K_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
@@ -2586,16 +2586,38 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                             default: break;
                         }
                         return;
-                    }
-                    // Multi-column MMVQ (up to eight columns) is dispatched once above.
-                    // For larger batches, preserve the existing per-column loop and
-                    // launch the single-column reordered kernel for every column.
-                    else {
+                    } else {
                         if (dst->src[0]->type == GGML_TYPE_IQ2_XXS) reorder_mul_mat_vec_iq2_q8_1_sycl<GGML_TYPE_IQ2_XXS>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                         else if (dst->src[0]->type == GGML_TYPE_IQ2_XS) reorder_mul_mat_vec_iq2_q8_1_sycl<GGML_TYPE_IQ2_XS>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                         else reorder_mul_mat_vec_iq2_q8_1_sycl<GGML_TYPE_IQ2_S>(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                     }
-                } else if (i == 0 || src1_ncols == 1) {
+                } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
+                    const int stride_col_y   = src1_padded_col_size / QK8_1;
+                    const int stride_col_dst = dst->ne[0];
+                    switch (dst->src[0]->type) {
+                        case GGML_TYPE_IQ2_XXS:
+                            launch_mul_mat_vec_q<QK_K, QI2_XXS / 2, block_iq2_xxs, VDR_IQ2_XXS_Q8_1_MMVQ,
+                                                 vec_dot_iq2_xxs_q8_1_moe, QK_K>(
+                                src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
+                                (int) src1_ncols, stride_col_y, stride_col_dst, stream);
+                            break;
+                        case GGML_TYPE_IQ2_XS:
+                            launch_mul_mat_vec_q<QK_K, QI2_XS / 2, block_iq2_xs, VDR_IQ2_XS_Q8_1_MMVQ,
+                                                 vec_dot_iq2_xs_q8_1_moe, QK_K>(
+                                src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
+                                (int) src1_ncols, stride_col_y, stride_col_dst, stream);
+                            break;
+                        case GGML_TYPE_IQ2_S:
+                            launch_mul_mat_vec_q<QK_K, QI2_S / 2, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ,
+                                                 vec_dot_iq2_s_q8_1, QK_K>(
+                                src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
+                                (int) src1_ncols, stride_col_y, stride_col_dst, stream);
+                            break;
+                        default:
+                            break;
+                    }
+                    return;
+                } else {
                     if (dst->src[0]->type == GGML_TYPE_IQ2_XXS) mul_mat_vec_iq2_xxs_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                     else if (dst->src[0]->type == GGML_TYPE_IQ2_XS) mul_mat_vec_iq2_xs_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                     else mul_mat_vec_iq2_s_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
@@ -2618,6 +2640,15 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         reorder_mul_mat_vec_iq3_q8_1_sycl<GGML_TYPE_IQ3_XXS>(
                             src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                     }
+                } else if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
+                    const int stride_col_y   = src1_padded_col_size / QK8_1;
+                    const int stride_col_dst = dst->ne[0];
+                    GGML_SYCL_DEBUG("Calling mul_mat_vec_iq3_xxs_q8_1_sycl multi-col ncols=%d\n", (int) src1_ncols);
+                    launch_mul_mat_vec_q<QK_K, QI3_XXS / 2, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ,
+                                         vec_dot_iq3_xxs_q8_1_moe, QK_K>(
+                        src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
+                        (int) src1_ncols, stride_col_y, stride_col_dst, stream);
+                    return;
                 } else {
                     mul_mat_vec_iq3_xxs_q8_1_sycl(
                         src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
@@ -2647,7 +2678,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_iq3_s_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2661,7 +2692,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         (int)src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_iq4_nl_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2674,7 +2705,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_iq4_xs_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2701,7 +2732,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_mxfp4_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
@@ -2714,7 +2745,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                         src0_dd_i, src1_ddq_i, dst_dd_i, ne00, row_diff,
                         src1_ncols, stride_col_y, stride_col_dst, stream);
                     return;
-                } else if (i == 0 || src1_ncols == 1) {
+                } else {
                     mul_mat_vec_nvfp4_q8_1_sycl(src0_dd_i, src1_ddq_i_bs, dst_dd_i_bs, ne00, row_diff, stream);
                 }
                 break;
