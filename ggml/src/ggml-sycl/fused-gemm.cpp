@@ -348,29 +348,60 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t sr
     return best;
 }
 
-// src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
+// src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory.
+// One work-group transposes a 32x32 (n x k) tile through SLM: lanes load along k
+// (coalesced), then along n (coalesced packed stores), instead of one scatter side.
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
                               dpct::queue_ptr stream) {
-    constexpr int V   = 4 / sizeof(typename E::store);
-    const int     kqs = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const int idx = id[0];
-        const int n   = idx / kqs;
-        const int kq  = idx - n * kqs;
-        typename E::store vals[V] = {};
-        if (n < N) {
-            const T_src * src = y + (size_t) n * K + V * kq;
+    using tsb_t = typename E::store;
+    constexpr int V       = 4 / sizeof(tsb_t);
+    constexpr int PTN     = 32;
+    constexpr int PTK     = 32;
+    constexpr int PTWG    = 256;
+    constexpr int PSTRIDE = PTK + V;  // pad so SLM column reads hit distinct banks
+    const int     kqs     = K / V;
+    const int     nblocks = (Npad + PTN - 1) / PTN;
+    const int     kblocks = (K + PTK - 1) / PTK;
+    if (nblocks <= 0 || kblocks <= 0) {
+        return;
+    }
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<tsb_t, 1> slm((size_t) PTN * PSTRIDE, cgh);
+        cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(nblocks, kblocks), sycl::range<2>(1, PTWG)),
+                         [=](sycl::nd_item<2> item) {
+                             tsb_t *       sm  = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+                             const int     lid = item.get_local_linear_id();
+                             const int     cb  = item.get_group(0);
+                             const int     kb  = item.get_group(1);
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = E::cvt((float) src[v]);
-            }
-        }
-        typename E::store * out = packed + ((size_t) kq * Npad + n) * V;
+                             for (int base = 0; base < PTN; base += PTWG / PTK) {
+                                 const int nl = base + lid / PTK;
+                                 const int kl = lid - (lid / PTK) * PTK;
+                                 const int n  = cb * PTN + nl;
+                                 const int k  = kb * PTK + kl;
+                                 tsb_t     val{};
+                                 if (n < N && k < K) {
+                                     val = E::cvt((float) y[(size_t) n * K + k]);
+                                 }
+                                 sm[nl * PSTRIDE + kl] = val;
+                             }
+                             sycl::group_barrier(item.get_group());
+                             constexpr int stores = PTN * (PTK / V);
+                             for (int idx = lid; idx < stores; idx += PTWG) {
+                                 const int nl = idx & (PTN - 1);
+                                 const int kql = idx / PTN;
+                                 const int n   = cb * PTN + nl;
+                                 const int kq  = kb * (PTK / V) + kql;
+                                 if (n < Npad && kq < kqs) {
+                                     tsb_t * out = packed + ((size_t) kq * Npad + n) * V;
 #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+                                     for (int v = 0; v < V; ++v) {
+                                         out[v] = sm[nl * PSTRIDE + kql * V + v];
+                                     }
+                                 }
+                             }
+                         });
     });
 }
 
@@ -1118,33 +1149,65 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
 }
 
 // src1 f32 rows -> packed [K/V][n_tiles*BN][V], tile t holds its rows [n0, n1) at columns t*BN..,
-// zero past n1. The column runs fastest so a sub-group writes one contiguous run.
+// zero past n1. One work-group transposes a PTN x PTK (n x k) slice of a tile through SLM:
+// lanes load along k (coalesced), then along n (coalesced packed stores), and the tile is
+// read once per k-block instead of once per (row, k) element.
 template <typename S>
 static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const ggml_sycl_gg_tile * tiles, int Npad,
                                 int K, dpct::queue_ptr stream) {
-    using E        = typename S::EB;
-    constexpr int V = S::VNNI;
-    const int kqs   = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const size_t idx = id[0];
-        const int    kq  = idx / Npad;
-        const int    n   = idx - (size_t) kq * Npad;
-        const ggml_sycl_gg_tile tile = tiles[n / S::BN];
-        const int    row = tile.n0 + n % S::BN;
-        // one guarded load run per work-item, as a per-element select costs ~1.5% prefill
-        typename S::tsb vals[V] = {};
-        if (row < tile.n1) {
-            const float * src = y + (size_t) row * K + V * kq;
+    using E           = typename S::EB;
+    using tsb_t       = typename S::tsb;
+    constexpr int V   = S::VNNI;
+    constexpr int PTN = 32;
+    constexpr int PTK = 32;
+    constexpr int PTWG    = 256;
+    constexpr int PSTRIDE = PTK + V;
+    static_assert(S::BN % PTN == 0, "pack tile must divide the GEMM tile width");
+    const int kqs     = K / V;
+    const int nblocks = Npad / PTN;
+    const int kblocks = (K + PTK - 1) / PTK;
+    if (nblocks <= 0 || kblocks <= 0) {
+        return;
+    }
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<tsb_t, 1> slm((size_t) PTN * PSTRIDE, cgh);
+        cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(nblocks, kblocks), sycl::range<2>(1, PTWG)),
+                         [=](sycl::nd_item<2> item) {
+                             tsb_t *       sm  = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+                             const int     lid = item.get_local_linear_id();
+                             const int     cb  = item.get_group(0);
+                             const int     kb  = item.get_group(1);
+                             const int     t   = (cb * PTN) / S::BN;
+                             const ggml_sycl_gg_tile tile = tiles[t];
+                             const int     col0 = cb * PTN - t * S::BN;
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = E::cvt(src[v]);
-            }
-        }
-        typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+                             for (int base = 0; base < PTN; base += PTWG / PTK) {
+                                 const int nl  = base + lid / PTK;
+                                 const int kl  = lid - (lid / PTK) * PTK;
+                                 const int row = tile.n0 + col0 + nl;
+                                 const int k   = kb * PTK + kl;
+                                 tsb_t     val{};
+                                 if (row < tile.n1 && k < K) {
+                                     val = E::cvt(y[(size_t) row * K + k]);
+                                 }
+                                 sm[nl * PSTRIDE + kl] = val;
+                             }
+                             sycl::group_barrier(item.get_group());
+                             constexpr int stores = PTN * (PTK / V);
+                             for (int idx = lid; idx < stores; idx += PTWG) {
+                                 const int nl  = idx & (PTN - 1);
+                                 const int kql = idx / PTN;
+                                 const int n   = cb * PTN + nl;
+                                 const int kq  = kb * (PTK / V) + kql;
+                                 if (kq < kqs) {
+                                     tsb_t * out = packed + ((size_t) kq * Npad + n) * V;
 #pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+                                     for (int v = 0; v < V; ++v) {
+                                         out[v] = sm[nl * PSTRIDE + kql * V + v];
+                                     }
+                                 }
+                             }
+                         });
     });
 }
 
