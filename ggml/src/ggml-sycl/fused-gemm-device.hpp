@@ -7,15 +7,7 @@
 #include "fused-gemm.hpp"
 #include "layout.hpp"
 
-using ggml_sycl_grouped_gemm_tile = ggml_sycl_gg_tile;
-
-struct ggml_sycl_grouped_gemm_rows {
-    char *                   base;
-    const mmid_row_mapping * map;
-    int64_t                  ne1;
-    size_t                   nb1;
-    size_t                   nb2;
-};
+// ggml_sycl_grouped_gemm_tile / ggml_sycl_grouped_gemm_rows are in fused-gemm.hpp.
 
 static constexpr int GGML_SYCL_FG_BN = 32;
 static constexpr int FG_KSPLIT = 4;
@@ -46,13 +38,5 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered,
                                            int64_t n_as, int64_t n_ids, int64_t n_tokens,
                                            int64_t M, int64_t K,
                                            ggml_sycl_pool & pool, dpct::queue_ptr stream);
-
-// Upstream per-matrix fused GEMM entry point. The implementation has an extra
-// reordered-layout argument and is renamed in fused-gemm-device.cpp to keep it
-// separate from Syclonith's existing fused-gemm.cpp implementation.
-bool ggml_sycl_upstream_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered,
-                                           const void * src0, const void * src1, ggml_type src1_type,
-                                           int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K,
-                                           int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
 #endif // GGML_SYCL_FUSED_GEMM_DEVICE_HPP
