@@ -565,8 +565,71 @@ struct ggml_backend_sycl_context {
         return eng;
     }
 
+    struct dnnl_gemm_cache_key {
+        const void * eng;
+        int m;
+        int n;
+        int k;
+        int at;
+        int bt;
+        int ct;
+        dnnl_dim_t stra0;
+        dnnl_dim_t stra1;
+        dnnl_dim_t stra2;
+        dnnl_dim_t strb0;
+        dnnl_dim_t strb1;
+        dnnl_dim_t strb2;
+        dnnl_dim_t batches_a;
+        dnnl_dim_t batches_b;
+
+        bool operator==(const dnnl_gemm_cache_key & o) const {
+            return eng == o.eng && m == o.m && n == o.n && k == o.k &&
+                   at == o.at && bt == o.bt && ct == o.ct &&
+                   stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
+                   strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
+                   batches_a == o.batches_a && batches_b == o.batches_b;
+        }
+    };
+
+    struct dnnl_gemm_cache_key_hash {
+        size_t operator()(const dnnl_gemm_cache_key & key) const {
+            size_t h = 0;
+            auto mix = [&h](size_t v) {
+                h ^= v + static_cast<size_t>(0x9e3779b97f4a7c15ULL) + (h << 6) + (h >> 2);
+            };
+            mix(std::hash<const void *>{}(key.eng));
+            mix(std::hash<int>{}(key.m));
+            mix(std::hash<int>{}(key.n));
+            mix(std::hash<int>{}(key.k));
+            mix(std::hash<int>{}(key.at));
+            mix(std::hash<int>{}(key.bt));
+            mix(std::hash<int>{}(key.ct));
+            mix(std::hash<dnnl_dim_t>{}(key.stra0));
+            mix(std::hash<dnnl_dim_t>{}(key.stra1));
+            mix(std::hash<dnnl_dim_t>{}(key.stra2));
+            mix(std::hash<dnnl_dim_t>{}(key.strb0));
+            mix(std::hash<dnnl_dim_t>{}(key.strb1));
+            mix(std::hash<dnnl_dim_t>{}(key.strb2));
+            mix(std::hash<dnnl_dim_t>{}(key.batches_a));
+            mix(std::hash<dnnl_dim_t>{}(key.batches_b));
+            return h;
+        }
+    };
+
+    struct dnnl_gemm_cache_entry {
+        dnnl::memory::desc a_md;
+        dnnl::memory::desc b_md;
+        dnnl::memory::desc dst_md;
+        dnnl::memory::desc scratchpad_md;
+        dnnl::matmul       prim;
+    };
+
+    static constexpr size_t MAX_DNNL_GEMM_CACHE_ENTRIES = 512;
+
     std::unordered_map<sycl::queue*, dnnl::stream> stream_map;
     std::unordered_map<sycl::queue*, dnnl::engine> engine_map;
+    // declared after engine_map so cached primitives are destroyed before their engine
+    std::unordered_map<dnnl_gemm_cache_key, dnnl_gemm_cache_entry, dnnl_gemm_cache_key_hash> dnnl_gemm_cache;
     dnnl::stream stream_dnnl(int device, int _stream) {
         auto q = stream(device, _stream);
         return stream_dnnl(q);

@@ -345,65 +345,55 @@ static void dequantize_row_iq1_m_sycl(const void *vx, dst_t *y, const int64_t k,
     }
 }
 
+template <typename F>
+static void dequantize_row_iq_sycl(const int64_t nb, dpct::queue_ptr stream, F fn) {
+    if (nb <= 0) {
+        return;
+    }
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    constexpr int64_t threads_per_block = 32;
+    constexpr int64_t blocks_per_wg     = 4;
+    const int64_t     active_blocks     = blocks_per_wg < nb ? blocks_per_wg : nb;
+    const int64_t     local_range       = active_blocks * threads_per_block;
+    const int64_t     num_groups        = (nb + active_blocks - 1) / active_blocks;
+    const int64_t     global_range      = num_groups * local_range;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>(1, 1, global_range), sycl::range<3>(1, 1, local_range)),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t i   = item_ct1.get_global_id(2) / threads_per_block;
+            const int64_t tid = item_ct1.get_local_id(2) % threads_per_block;
+            if (i >= nb) {
+                return;
+            }
+            fn(i, tid);
+        });
+}
+
 template <typename dst_t>
 static void dequantize_row_iq2_xxs_sycl(const void *vx, dst_t *y, const int64_t k,
                                         dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    {
-        dpct::has_capability_or_fail(stream->get_device(),
-                                     {sycl::aspect::fp16});
-
-        stream->submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb) *
-                                                   sycl::range<3>(1, 1, 32),
-                                               sycl::range<3>(1, 1, 32)),
-                             [=](sycl::nd_item<3> item_ct1) {
-                                 dequantize_block_iq2_xxs(
-                                     vx, y, item_ct1, iq2xxs_grid,
-                                     ksigns_iq2xs, kmask_iq2xs);
-                             });
-        });
-    }
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq2_xxs_at(vx, y, i, tid, iq2xxs_grid);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_xs_sycl(const void *vx, dst_t *y, const int64_t k,
                                        dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    {
-        dpct::has_capability_or_fail(stream->get_device(),
-                                     {sycl::aspect::fp16});
-
-        stream->submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb) *
-                                                   sycl::range<3>(1, 1, 32),
-                                               sycl::range<3>(1, 1, 32)),
-                             [=](sycl::nd_item<3> item_ct1) {
-                                 dequantize_block_iq2_xs(
-                                     vx, y, item_ct1, iq2xs_grid,
-                                     ksigns_iq2xs, kmask_iq2xs);
-                             });
-        });
-    }
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq2_xs_at(vx, y, i, tid, iq2xs_grid);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_s_sycl(const void *vx, dst_t *y, const int64_t k,
                                       dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    {
-        dpct::has_capability_or_fail(stream->get_device(),
-                                     {sycl::aspect::fp16});
-
-        stream->submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb) *
-                                                   sycl::range<3>(1, 1, 32),
-                                               sycl::range<3>(1, 1, 32)),
-                             [=](sycl::nd_item<3> item_ct1) {
-                                 dequantize_block_iq2_s(vx, y, item_ct1);
-                             });
-        });
-    }
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq2_s_at(vx, y, i, tid);
+    });
 }
 
 
@@ -411,71 +401,41 @@ template <typename dst_t>
 static void dequantize_row_iq3_xxs_sycl(const void *vx, dst_t *y, const int64_t k,
                                         dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    {
-        dpct::has_capability_or_fail(stream->get_device(),
-                                     {sycl::aspect::fp16});
-
-        stream->submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb) *
-                                                   sycl::range<3>(1, 1, 32),
-                                               sycl::range<3>(1, 1, 32)),
-                             [=](sycl::nd_item<3> item_ct1) {
-                                 dequantize_block_iq3_xxs(
-                                     vx, y, item_ct1, iq3xxs_grid,
-                                     ksigns_iq2xs, kmask_iq2xs);
-                             });
-        });
-    }
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq3_xxs_at(vx, y, i, tid, iq3xxs_grid);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq3_xxs_sycl_reorder(const void * vx, dst_t * y, const int64_t k,
                                                 dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, nb) * sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32)),
-        [=](sycl::nd_item<3> item_ct1) {
-            const int64_t i = item_ct1.get_group(2);
-            dequantize_block_iq3_xxs_reorder(
-                vx, y + i * QK_K, i, item_ct1, nb, iq3xxs_grid, ksigns_iq2xs, kmask_iq2xs);
-        });
-}
-
-// a reordered iq2 expert slice of k values: one work-group of 32 a block, as the canonical launchers
-template <typename dst_t, typename F>
-static void dequantize_row_layout_reorder_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream,
-                                               F block) {
-    const int64_t nb = k / QK_K;
-    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb * 32), sycl::range<3>(1, 1, 32)),
-                         [=](sycl::nd_item<3> item_ct1) {
-                             const int64_t i = item_ct1.get_group(2);
-                             block(vx, y + i * QK_K, i, item_ct1, nb);
-                         });
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq3_xxs_reorder_at(vx, y + i * QK_K, i, tid, nb, iq3xxs_grid);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_xxs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, int64_t i,
-                                                            const sycl::nd_item<3> & it, int64_t nb) {
-        dequantize_block_iq2_xxs_reorder(x, yy, i, it, nb);
+    const int64_t nb = k / QK_K;
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq2_xxs_reorder_at(vx, y + i * QK_K, i, tid, nb);
     });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_xs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, int64_t i,
-                                                            const sycl::nd_item<3> & it, int64_t nb) {
-        dequantize_block_iq2_xs_reorder(x, yy, i, it, nb);
+    const int64_t nb = k / QK_K;
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq2_xs_reorder_at(vx, y + i * QK_K, i, tid, nb);
     });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq2_s_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    dequantize_row_layout_reorder_sycl(vx, y, k, stream, [](const void * x, dst_t * yy, int64_t i,
-                                                            const sycl::nd_item<3> & it, int64_t nb) {
-        dequantize_block_iq2_s_reorder(x, yy, i, it, nb);
+    const int64_t nb = k / QK_K;
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq2_s_reorder_at(vx, y + i * QK_K, i, tid, nb);
     });
 }
 
@@ -484,33 +444,18 @@ template <typename dst_t>
 static void dequantize_row_iq3_s_sycl(const void *vx, dst_t *y, const int64_t k,
                                         dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    {
-        dpct::has_capability_or_fail(stream->get_device(),
-                                     {sycl::aspect::fp16});
-
-        stream->submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb) *
-                                                   sycl::range<3>(1, 1, 32),
-                                               sycl::range<3>(1, 1, 32)),
-                             [=](sycl::nd_item<3> item_ct1) {
-                                 dequantize_block_iq3_s(
-                                     vx, y, item_ct1, kmask_iq2xs, iq3s_grid);
-                             });
-        });
-    }
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq3_s_at(vx, y, i, tid, iq3s_grid);
+    });
 }
 
 template <typename dst_t>
 static void dequantize_row_iq3_s_sycl_reorder(const void * vx, dst_t * y, const int64_t k,
                                               dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, nb) * sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32)),
-        [=](sycl::nd_item<3> item_ct1) {
-            const int64_t i = item_ct1.get_group(2);
-            dequantize_block_iq3_s_reorder(vx, y + i * QK_K, i, item_ct1, nb, kmask_iq2xs, iq3s_grid);
-        });
+    dequantize_row_iq_sycl(nb, stream, [=](int64_t i, int64_t tid) {
+        dequantize_block_iq3_s_reorder_at(vx, y + i * QK_K, i, tid, nb, iq3s_grid);
+    });
 }
 
 template <typename dst_t>
