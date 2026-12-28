@@ -5226,6 +5226,14 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_xs>(x, n, stream); });
             case GGML_TYPE_IQ2_S:
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_s>(x, n, stream); });
+            case GGML_TYPE_IQ3_XXS:
+                return reorder_qw_each_expert(
+                    data_device, src0->nb[2], src0->ne[2],
+                    [&](uint8_t * x, size_t n) { return reorder_qw_iq3_xxs(x, n, stream); });
+            case GGML_TYPE_IQ3_S:
+                return reorder_qw_each_expert(
+                    data_device, src0->nb[2], src0->ne[2],
+                    [&](uint8_t * x, size_t n) { return reorder_qw_iq3_s(x, n, stream); });
             case GGML_TYPE_Q4_K:
                 return reorder_qw_q4_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q5_K:
@@ -5322,7 +5330,8 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K &&
         src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 &&
-        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S) {
+        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S &&
+        src0->type != GGML_TYPE_IQ3_XXS && src0->type != GGML_TYPE_IQ3_S) {
         return;
     }
     if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) &&
@@ -5333,8 +5342,9 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
-    // Reordered IQ2_XXS readers load packed sign/scale words as 16-bit pairs.
-    if (src0->type == GGML_TYPE_IQ2_XXS &&
+    // Reordered IQ2_XXS and IQ3 readers load packed metadata through 16-bit pointers.
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ3_XXS ||
+         src0->type == GGML_TYPE_IQ3_S) &&
         (src0->nb[2] % sizeof(ggml_half) != 0 || (uintptr_t) src0->data % sizeof(ggml_half) != 0)) {
         return;
     }
@@ -6110,6 +6120,9 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     if (use_reorder) {
         if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) {
             GGML_SYCL_DEBUG("[SYCL] IQ2 reordered MoE DP4A/MMVQ selected: type=%s, ncols=%lld\n",
+                            ggml_type_name(src0->type), (long long) ne10);
+        } else if (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S) {
+            GGML_SYCL_DEBUG("[SYCL] IQ3 reordered MoE DP4A/MMVQ selected: type=%s, ncols=%lld\n",
                             ggml_type_name(src0->type), (long long) ne10);
         }
         return ggml_sycl_mul_mat_vec_q_id_reorder(

@@ -256,11 +256,22 @@ option(GGML_SYCL_HOST_MEM_FALLBACK          "ggml: allow host memory fallback in
 option(GGML_SYCL_SUPPORT_LEVEL_ZERO_API     "ggml: use Level Zero API in SYCL backend"  ON)
 option(GGML_SYCL_DNN                        "ggml: enable oneDNN in the SYCL backend"         ON)
 option(GGML_SYCL_AOT_4GB_BUFFERS            "ggml: enable >4GB buffer addressing in SYCL spir64_gen AOT builds" ON)
-option(GGML_SYCL_NATIVE_DP4A                "ggml: use packed 4x8-bit integer dot-product builtins in SYCL kernels (experimental)" OFF)
 set   (GGML_SYCL_TARGET "INTEL" CACHE STRING
                                             "ggml: sycl target device")
 set   (GGML_SYCL_DEVICE_ARCH "" CACHE STRING
                                             "ggml: sycl device architecture")
+
+# Native SPIR-V integer dot products require an explicit AOT target so the
+# translator can enable SPV_KHR_integer_dot_product. Enable them by default
+# for the Arc 140T target this fork is tuned for; leave other targets opt-in.
+if (GGML_SYCL_DEVICE_ARCH STREQUAL "arl-h")
+    set(_ggml_sycl_native_dp4a_default ON)
+else()
+    set(_ggml_sycl_native_dp4a_default OFF)
+endif()
+option(GGML_SYCL_NATIVE_DP4A
+       "ggml: use packed 4x8-bit integer dot-product builtins in SYCL kernels (experimental; default ON for arl-h AOT)"
+       ${_ggml_sycl_native_dp4a_default})
 
 option(GGML_OPENVINO                        "ggml: use OPENVINO"                              OFF)
 option(GGML_ET                              "ggml: use ET backend"                            OFF)
