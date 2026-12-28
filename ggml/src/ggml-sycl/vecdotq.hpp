@@ -1606,15 +1606,16 @@ vec_dot_iq2_xxs_q8_1(const void *__restrict__ vbq,
     const int w31 = ((uint32_t)(grid3 >> 32) ^ mask31) + (mask31 & 0x01010101);
 
     const int * q8_words = (const int *) q8;
-    const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-    const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-    const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-    const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-    const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-    const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-    const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-    const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-    const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+    // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+    int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+    int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+    int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+    int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+    acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+    acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+    acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+    acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+    const int sumi = (acc0 + acc1) + (acc2 + acc3);
 
     const float d = (float)bq2->d * (0.5f + (aux32 >> 28)) * bq8_1[ib32].ds[0] * 0.25f;
     return d * sumi;
@@ -1662,7 +1663,11 @@ vec_dot_iq2_xs_q8_1(const void *__restrict__ vbq,
     const int8_t   * q8 = bq8_1[ib32].qs;
     const uint8_t ls1 = bq2->scales[ib32] & 0xf;
     const uint8_t ls2 = bq2->scales[ib32] >>  4;
-    int sumi1 = 0;
+    const int * q8_words = reinterpret_cast<const int *>(q8);
+    int sumi1_l = 0;
+    int sumi1_h = 0;
+    int sumi2_l = 0;
+    int sumi2_h = 0;
 #pragma unroll
     for (int l = 0; l < 2; ++l) {
         const uint64_t grid = iq2xs_grid[q2[l] & 511];
@@ -1671,11 +1676,9 @@ vec_dot_iq2_xs_q8_1(const void *__restrict__ vbq,
         const uint32_t signs1 = iq_sign_mask(sign_bits >> 4);
         const int grid_l = ((uint32_t)grid ^ signs0) + (signs0 & 0x01010101);
         const int grid_h = ((uint32_t)(grid >> 32) ^ signs1) + (signs1 & 0x01010101);
-        sumi1 = dpct::dp4a(grid_l, *((const int *)q8 + 0), sumi1);
-        sumi1 = dpct::dp4a(grid_h, *((const int *)q8 + 1), sumi1);
-        q8 += 8;
+        sumi1_l = dpct::dp4a(grid_l, q8_words[2 * l + 0], sumi1_l);
+        sumi1_h = dpct::dp4a(grid_h, q8_words[2 * l + 1], sumi1_h);
     }
-    int sumi2 = 0;
 #pragma unroll
     for (int l = 2; l < 4; ++l) {
         const uint64_t grid = iq2xs_grid[q2[l] & 511];
@@ -1684,12 +1687,12 @@ vec_dot_iq2_xs_q8_1(const void *__restrict__ vbq,
         const uint32_t signs1 = iq_sign_mask(sign_bits >> 4);
         const int grid_l = ((uint32_t)grid ^ signs0) + (signs0 & 0x01010101);
         const int grid_h = ((uint32_t)(grid >> 32) ^ signs1) + (signs1 & 0x01010101);
-        sumi2 = dpct::dp4a(grid_l, *((const int *)q8 + 0), sumi2);
-        sumi2 = dpct::dp4a(grid_h, *((const int *)q8 + 1), sumi2);
-        q8 += 8;
+        sumi2_l = dpct::dp4a(grid_l, q8_words[2 * l + 0], sumi2_l);
+        sumi2_h = dpct::dp4a(grid_h, q8_words[2 * l + 1], sumi2_h);
     }
     const float d = (float)bq2->d * bq8_1[ib32].ds[0] * 0.25f;
-    return d * ((0.5f + ls1) * sumi1 + (0.5f + ls2) * sumi2);
+    return d * ((0.5f + ls1) * (sumi1_l + sumi1_h) +
+                (0.5f + ls2) * (sumi2_l + sumi2_h));
 #else
     assert(false);
     return 0.f;
@@ -1713,42 +1716,41 @@ vec_dot_iq2_s_q8_1(const void *__restrict__ vbq,
     const uint8_t * signs = bq2->qs + QK_K/8 + 4*ib32;
     const uint8_t ls1 = bq2->scales[ib32] & 0xf;
     const uint8_t ls2 = bq2->scales[ib32] >>  4;
-    int sumi1 = 0;
+    const int * q8_words = reinterpret_cast<const int *>(q8);
+    int sumi1_l = 0;
+    int sumi1_h = 0;
+    int sumi2_l = 0;
+    int sumi2_h = 0;
+#pragma unroll
     for (int l = 0; l < 2; ++l) {
-        const uint32_t * grid = (const uint32_t *)(iq2s_grid + (bq2->qs[4*ib32+l] | ((bq2->qh[ib32] << (8-2*l)) & 0x300)));
-        const uint32_t signs0 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201,
-            std::equal_to<>());
-        const uint32_t signs1 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[l] >> 4) * 0x01010101) & 0x08040201, 0x08040201,
-            std::equal_to<>());
+        const uint32_t * grid = reinterpret_cast<const uint32_t *>(
+            iq2s_grid + (bq2->qs[4 * ib32 + l] | ((bq2->qh[ib32] << (8 - 2 * l)) & 0x300)));
+        const uint32_t signs0 = iq_sign_mask(signs[l] & 0xf);
+        const uint32_t signs1 = iq_sign_mask(signs[l] >> 4);
+        // Keep byte-wise negation to avoid cross-byte borrow in packed values.
         const int grid_l = dpct::vectorized_binary<sycl::uchar4>(
             grid[0] ^ signs0, signs0, std::minus<>());
         const int grid_h = dpct::vectorized_binary<sycl::uchar4>(
             grid[1] ^ signs1, signs1, std::minus<>());
-        sumi1 = dpct::dp4a(grid_l, *((const int *)q8 + 0), sumi1);
-        sumi1 = dpct::dp4a(grid_h, *((const int *)q8 + 1), sumi1);
-        q8 += 8;
+        sumi1_l = dpct::dp4a(grid_l, q8_words[2 * l + 0], sumi1_l);
+        sumi1_h = dpct::dp4a(grid_h, q8_words[2 * l + 1], sumi1_h);
     }
-    int sumi2 = 0;
+#pragma unroll
     for (int l = 2; l < 4; ++l) {
-        const uint32_t * grid = (const uint32_t *)(iq2s_grid + (bq2->qs[4*ib32+l] | ((bq2->qh[ib32] << (8-2*l)) & 0x300)));
-        const uint32_t signs0 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[l] & 0xf) * 0x01010101) & 0x08040201, 0x08040201,
-            std::equal_to<>());
-        const uint32_t signs1 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[l] >> 4) * 0x01010101) & 0x08040201, 0x08040201,
-            std::equal_to<>());
+        const uint32_t * grid = reinterpret_cast<const uint32_t *>(
+            iq2s_grid + (bq2->qs[4 * ib32 + l] | ((bq2->qh[ib32] << (8 - 2 * l)) & 0x300)));
+        const uint32_t signs0 = iq_sign_mask(signs[l] & 0xf);
+        const uint32_t signs1 = iq_sign_mask(signs[l] >> 4);
         const int grid_l = dpct::vectorized_binary<sycl::uchar4>(
             grid[0] ^ signs0, signs0, std::minus<>());
         const int grid_h = dpct::vectorized_binary<sycl::uchar4>(
             grid[1] ^ signs1, signs1, std::minus<>());
-        sumi2 = dpct::dp4a(grid_l, *((const int *)q8 + 0), sumi2);
-        sumi2 = dpct::dp4a(grid_h, *((const int *)q8 + 1), sumi2);
-        q8 += 8;
+        sumi2_l = dpct::dp4a(grid_l, q8_words[2 * l + 0], sumi2_l);
+        sumi2_h = dpct::dp4a(grid_h, q8_words[2 * l + 1], sumi2_h);
     }
     const float d = (float)bq2->d * bq8_1[ib32].ds[0] * 0.25f;
-    return d * ((0.5f + ls1) * sumi1 + (0.5f + ls2) * sumi2);
+    return d * ((0.5f + ls1) * (sumi1_l + sumi1_h) +
+                (0.5f + ls2) * (sumi2_l + sumi2_h));
 #else
     assert(false);
 #endif
@@ -1841,18 +1843,17 @@ vec_dot_iq3_xxs_q8_1_dp4a_ilp(const void *__restrict__ vbq,
     const int w30 = (grid30 ^ signs30) + (signs30 & 0x01010101);
     const int w31 = (grid31 ^ signs31) + (signs31 & 0x01010101);
 
-    // Each DP4A has its own zero-based accumulator. Integer addition is exact
-    // here (the complete 32-element dot is comfortably within int32 range).
-    const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-    const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-    const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-    const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-    const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-    const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-    const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-    const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-
-    const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+    // The complete 32-element integer dot is comfortably within int32 range.
+    // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+    int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+    int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+    int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+    int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+    acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+    acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+    acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+    acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+    const int sumi = (acc0 + acc1) + (acc2 + acc3);
     const float d = (float)bq2->d * (0.5f + (aux >> 28)) * q8_d * 0.5f;
     return d * sumi;
 #else
@@ -1914,15 +1915,16 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
         const int w30 = (g30 ^ s30) + (s30 & 0x01010101);
         const int w31 = (g31 ^ s31) + (s31 & 0x01010101);
 
-        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-        const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+        // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+        int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+        int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+        int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+        int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+        acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+        acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+        acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+        acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+        const int sumi = (acc0 + acc1) + (acc2 + acc3);
 
         const ggml_half d = *reinterpret_cast<const ggml_half *>(base + d_offset.first);
         return (float) d * (0.5f + (aux >> 28)) * q8_1_ds[iqs][0] * 0.5f * sumi;
@@ -1989,15 +1991,16 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XXS> {
         const int w30 = ((uint32_t) g3 ^ s30) + (s30 & 0x01010101);
         const int w31 = ((uint32_t) (g3 >> 32) ^ s31) + (s31 & 0x01010101);
 
-        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-        const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+        // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+        int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+        int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+        int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+        int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+        acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+        acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+        acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+        acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+        const int sumi = (acc0 + acc1) + (acc2 + acc3);
 
         const ggml_half d = *reinterpret_cast<const ggml_half *>(base + ibx_offset.second);
         return (float) d * (0.5f + (aux >> 28)) * q8_1_ds[iqs][0] * 0.25f * sumi;
@@ -2040,18 +2043,17 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_XS> {
         const int w30 = ((uint32_t) g3 ^ s30) + (s30 & 0x01010101);
         const int w31 = ((uint32_t) (g3 >> 32) ^ s31) + (s31 & 0x01010101);
 
-        // Four independent DP4A results per scale group avoid a single
-        // accumulator dependency chain without changing the integer dot.
-        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-        const int sumi0 = (p00 + p01) + (p10 + p11);
-        const int sumi1 = (p20 + p21) + (p30 + p31);
+        // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+        int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+        int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+        int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+        int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+        acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+        acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+        acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+        acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+        const int sumi0 = acc0 + acc1;
+        const int sumi1 = acc2 + acc3;
 
         const float d = (float) *reinterpret_cast<const ggml_half *>(base + d_offset.first) * q8_1_ds[iqs][0] * 0.25f;
         return d * ((0.5f + (sc & 0xf)) * sumi0 + (0.5f + (sc >> 4)) * sumi1);
@@ -2076,23 +2078,16 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_S> {
         const uint32_t * grid2 = reinterpret_cast<const uint32_t *>(iq2s_grid + (qs[4 * iqs + 2] | ((qh << 4) & 0x300)));
         const uint32_t * grid3 = reinterpret_cast<const uint32_t *>(iq2s_grid + (qs[4 * iqs + 3] | ((qh << 2) & 0x300)));
 
-        const uint32_t sg00 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[0] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg01 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[0] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg10 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[1] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg11 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[1] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg20 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[2] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg21 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[2] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg30 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[3] & 0xf) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
-        const uint32_t sg31 = dpct::vectorized_binary<sycl::uchar4>(
-            ((signs[3] >> 4) * 0x01010101) & 0x08040201, 0x08040201, std::equal_to<>());
+        const uint32_t sg00 = iq_sign_mask(signs[0] & 0xf);
+        const uint32_t sg01 = iq_sign_mask(signs[0] >> 4);
+        const uint32_t sg10 = iq_sign_mask(signs[1] & 0xf);
+        const uint32_t sg11 = iq_sign_mask(signs[1] >> 4);
+        const uint32_t sg20 = iq_sign_mask(signs[2] & 0xf);
+        const uint32_t sg21 = iq_sign_mask(signs[2] >> 4);
+        const uint32_t sg30 = iq_sign_mask(signs[3] & 0xf);
+        const uint32_t sg31 = iq_sign_mask(signs[3] >> 4);
 
+        // Keep byte-wise negation to avoid cross-byte borrow in packed values.
         const int w00 = dpct::vectorized_binary<sycl::uchar4>(grid0[0] ^ sg00, sg00, std::minus<>());
         const int w01 = dpct::vectorized_binary<sycl::uchar4>(grid0[1] ^ sg01, sg01, std::minus<>());
         const int w10 = dpct::vectorized_binary<sycl::uchar4>(grid1[0] ^ sg10, sg10, std::minus<>());
@@ -2102,16 +2097,17 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_S> {
         const int w30 = dpct::vectorized_binary<sycl::uchar4>(grid3[0] ^ sg30, sg30, std::minus<>());
         const int w31 = dpct::vectorized_binary<sycl::uchar4>(grid3[1] ^ sg31, sg31, std::minus<>());
 
-        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-        const int sumi0 = (p00 + p01) + (p10 + p11);
-        const int sumi1 = (p20 + p21) + (p30 + p31);
+        // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+        int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+        int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+        int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+        int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+        acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+        acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+        acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+        acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+        const int sumi0 = acc0 + acc1;
+        const int sumi1 = acc2 + acc3;
 
         const float d = (float) *reinterpret_cast<const ggml_half *>(base + d_offset.second) * q8_1_ds[iqs][0] * 0.25f;
         return d * ((0.5f + (sc & 0xf)) * sumi0 + (0.5f + (sc >> 4)) * sumi1);
@@ -2131,7 +2127,7 @@ vec_dot_iq3_s_q8_1_dp4a_ilp(const block_iq3_s *__restrict__ bq2,
     const uint8_t * qs = bq2->qs + 8 * ib32;
 
     // Keep the canonical IQ3_S codebook, sign and scale reconstruction unchanged.
-    // Independent integer partials expose DP4A instruction-level parallelism.
+    // Four independent accumulation chains limit live partials.
     const uint32_t g0 = iq3s_grid[qs[0] | ((bq2->qh[ib32] << 8) & 256)];
     const uint32_t g1 = iq3s_grid[qs[1] | ((bq2->qh[ib32] << 7) & 256)];
     const uint32_t g2 = iq3s_grid[qs[2] | ((bq2->qh[ib32] << 6) & 256)];
@@ -2163,15 +2159,16 @@ vec_dot_iq3_s_q8_1_dp4a_ilp(const block_iq3_s *__restrict__ bq2,
     const int w6 = (g6 ^ m6) + (m6 & 0x01010101);
     const int w7 = (g7 ^ m7) + (m7 & 0x01010101);
 
-    const int p0 = dpct::dp4a(w0, q8_words[0], 0);
-    const int p1 = dpct::dp4a(w1, q8_words[1], 0);
-    const int p2 = dpct::dp4a(w2, q8_words[2], 0);
-    const int p3 = dpct::dp4a(w3, q8_words[3], 0);
-    const int p4 = dpct::dp4a(w4, q8_words[4], 0);
-    const int p5 = dpct::dp4a(w5, q8_words[5], 0);
-    const int p6 = dpct::dp4a(w6, q8_words[6], 0);
-    const int p7 = dpct::dp4a(w7, q8_words[7], 0);
-    const int sumi = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+    // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+    int acc0 = dpct::dp4a(w0, q8_words[0], 0);
+    int acc1 = dpct::dp4a(w2, q8_words[2], 0);
+    int acc2 = dpct::dp4a(w4, q8_words[4], 0);
+    int acc3 = dpct::dp4a(w6, q8_words[6], 0);
+    acc0 = dpct::dp4a(w1, q8_words[1], acc0);
+    acc1 = dpct::dp4a(w3, q8_words[3], acc1);
+    acc2 = dpct::dp4a(w5, q8_words[5], acc2);
+    acc3 = dpct::dp4a(w7, q8_words[7], acc3);
+    const int sumi = (acc0 + acc1) + (acc2 + acc3);
 
     const float d =
         (float)bq2->d *
@@ -2240,15 +2237,16 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_S> {
         const int w30 = (g30 ^ s30) + (s30 & 0x01010101);
         const int w31 = (g31 ^ s31) + (s31 & 0x01010101);
 
-        const int p00 = dpct::dp4a(w00, q8_words[0], 0);
-        const int p01 = dpct::dp4a(w01, q8_words[1], 0);
-        const int p10 = dpct::dp4a(w10, q8_words[2], 0);
-        const int p11 = dpct::dp4a(w11, q8_words[3], 0);
-        const int p20 = dpct::dp4a(w20, q8_words[4], 0);
-        const int p21 = dpct::dp4a(w21, q8_words[5], 0);
-        const int p30 = dpct::dp4a(w30, q8_words[6], 0);
-        const int p31 = dpct::dp4a(w31, q8_words[7], 0);
-        const int sumi = ((p00 + p01) + (p10 + p11)) + ((p20 + p21) + (p30 + p31));
+        // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
+        int acc0 = dpct::dp4a(w00, q8_words[0], 0);
+        int acc1 = dpct::dp4a(w10, q8_words[2], 0);
+        int acc2 = dpct::dp4a(w20, q8_words[4], 0);
+        int acc3 = dpct::dp4a(w30, q8_words[6], 0);
+        acc0 = dpct::dp4a(w01, q8_words[1], acc0);
+        acc1 = dpct::dp4a(w11, q8_words[3], acc1);
+        acc2 = dpct::dp4a(w21, q8_words[5], acc2);
+        acc3 = dpct::dp4a(w31, q8_words[7], acc3);
+        const int sumi = (acc0 + acc1) + (acc2 + acc3);
 
         const float scale = 1 + 2 * ((scales[iqs / 2] >> (4 * (iqs % 2))) & 0xf);
         return (float) d * scale * q8_1_ds[iqs][0] * sumi;

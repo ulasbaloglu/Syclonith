@@ -620,6 +620,7 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
                                       int * __restrict__ KV_max,
                                       const int ne30,
                                       const int s31,
+                                      const int ne33,
                                       const int s33,
                                       int *     buf_iw) {
     auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -628,7 +629,8 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
     const int sequence = item_ct1.get_group(1);
     const int jt       = item_ct1.get_group(2);
 
-    mask += sequence*s33 + jt*ncols1*s31;
+    // Broadcast a shared mask across sequences when ne33 == 1.
+    mask += (sequence % ne33)*s33 + jt*ncols1*s31;
 
     if (tid < warp_size) {
         buf_iw[tid] = 1;
@@ -1039,8 +1041,10 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
+        const int ne33 = mask->ne[3];
         const int s33 = mask->nb[3] / sizeof(sycl::half2);
 
         const dpct::dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
@@ -1063,7 +1067,7 @@ void launch_fattn(
                                  [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
                                      GGML_UNUSED(item_ct1);
                                      flash_attn_mask_to_KV_max<ncols1, warp_size>(
-                                         mask_data_ct0, KV_max_ptr_ct1, iter_k, s31, s33,
+                                         mask_data_ct0, KV_max_ptr_ct1, iter_k, s31, ne33, s33,
                                          buf_iw_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
                                  });
             });

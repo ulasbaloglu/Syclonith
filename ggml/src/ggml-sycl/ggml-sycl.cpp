@@ -1178,6 +1178,12 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         queue_ptr stream_src = src_ctx->stream;
         size_t size = ggml_nbytes(src);
 
+        // dev2dev_memcpy is for two devices, its Level Zero path can hang on a copy within one device
+        if (src_ctx->device == dst_ctx->device) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(dst->data, src->data, size).wait()));
+            return true;
+        }
+
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
 
@@ -5220,6 +5226,14 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_xs>(x, n, stream); });
             case GGML_TYPE_IQ2_S:
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) { return reorder_qw_layout<block_iq2_s>(x, n, stream); });
+            case GGML_TYPE_IQ3_XXS:
+                return reorder_qw_each_expert(
+                    data_device, src0->nb[2], src0->ne[2],
+                    [&](uint8_t * x, size_t n) { return reorder_qw_iq3_xxs(x, n, stream); });
+            case GGML_TYPE_IQ3_S:
+                return reorder_qw_each_expert(
+                    data_device, src0->nb[2], src0->ne[2],
+                    [&](uint8_t * x, size_t n) { return reorder_qw_iq3_s(x, n, stream); });
             case GGML_TYPE_Q4_K:
                 return reorder_qw_q4_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q5_K:
@@ -5316,7 +5330,8 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_K &&
         src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 &&
-        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S) {
+        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S &&
+        src0->type != GGML_TYPE_IQ3_XXS && src0->type != GGML_TYPE_IQ3_S) {
         return;
     }
     if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) &&
@@ -5327,8 +5342,9 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
-    // Reordered IQ2_XXS readers load packed sign/scale words as 16-bit pairs.
-    if (src0->type == GGML_TYPE_IQ2_XXS &&
+    // Reordered IQ2_XXS and IQ3 readers load packed metadata through 16-bit pointers.
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ3_XXS ||
+         src0->type == GGML_TYPE_IQ3_S) &&
         (src0->nb[2] % sizeof(ggml_half) != 0 || (uintptr_t) src0->data % sizeof(ggml_half) != 0)) {
         return;
     }
@@ -5399,10 +5415,8 @@ static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggm
     }
 }
 
-// Restrict the upstream device-scheduled grouped GEMM to the well-tested Q4_K/Q5_K
-// multi-token prefill case. Single-token decode, MTP/small batches, weighted down-sum,
-// split buffers, non-F32 activations and every unsupported shape retain Syclonith's
-// existing dispatch unchanged.
+// The device scheduler and grouped GEMM validate the supported type, layout,
+// precision and shape. Unsupported cases retain the existing host fallback.
 static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_context & ctx,
                                                          const ggml_tensor * dst,
                                                          bool allow_reorder = true) {
@@ -5417,7 +5431,6 @@ static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_contex
     if (src0 == nullptr || src1 == nullptr || ids == nullptr || src0->data == nullptr ||
         src1->data == nullptr || ids->data == nullptr || dst->data == nullptr ||
         ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
-        (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) ||
         src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         src1->ne[2] < 64 || ids->ne[1] != src1->ne[2] || ids->ne[0] <= 0 ||
         src0->ne[2] <= 0 || src1->ne[0] != src0->ne[0] || dst->ne[0] != src0->ne[1] ||
@@ -6107,6 +6120,9 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     if (use_reorder) {
         if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S) {
             GGML_SYCL_DEBUG("[SYCL] IQ2 reordered MoE DP4A/MMVQ selected: type=%s, ncols=%lld\n",
+                            ggml_type_name(src0->type), (long long) ne10);
+        } else if (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S) {
+            GGML_SYCL_DEBUG("[SYCL] IQ3 reordered MoE DP4A/MMVQ selected: type=%s, ncols=%lld\n",
                             ggml_type_name(src0->type), (long long) ne10);
         }
         return ggml_sycl_mul_mat_vec_q_id_reorder(
@@ -6811,7 +6827,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 });
             if (g_ggml_sycl_debug) {
                 GGML_LOG_INFO("SYCL MoE prefill: upstream device scheduler + grouped %s GEMM active (ESIMD mode %d)\n",
-                              src0->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", g_ggml_sycl_mmid_esimd);
+                              ggml_type_name(src0->type), g_ggml_sycl_mmid_esimd);
             }
             return;
         }
@@ -11112,6 +11128,21 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     auto * ctx1 = (ggml_backend_sycl_context *) comm_ctx->backends[1]->context;
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
+
+    // Zero tensors skipped due to a zero-sized slice before reducing (matches CUDA/fallback behavior).
+    const bool compute0 = (tensors[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    const bool compute1 = (tensors[1]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    if (!compute0 && !compute1) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+        q1->memset(tensors[1]->data, 0, nbytes);
+        return true;
+    }
+    if (!compute0) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+    }
+    if (!compute1) {
+        q1->memset(tensors[1]->data, 0, nbytes);
+    }
 
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
