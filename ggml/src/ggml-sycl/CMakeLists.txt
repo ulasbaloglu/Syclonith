@@ -206,6 +206,17 @@ else()
 endif()
 target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_DNNL=${GGML_SYCL_DNNL})
 
+if (GGML_SYCL_NATIVE_DP4A)
+    if (NOT GGML_SYCL_DEVICE_ARCH)
+        message(FATAL_ERROR
+            "GGML_SYCL_NATIVE_DP4A requires an explicit GGML_SYCL_DEVICE_ARCH "
+            "AOT target with packed 4x8-bit integer dot-product support")
+    endif()
+    target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_NATIVE_DP4A)
+    message(STATUS "Using packed 4x8-bit integer dot-product builtins for dpct::dp4a (experimental)")
+    message(STATUS "Verify the generated IGC ISA contains hardware DP4A before benchmarking")
+endif()
+
 if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()
@@ -255,6 +266,21 @@ if (GGML_SYCL_DEVICE_ARCH)
     endif()
     set(_ggml_sycl_aot_backend_options
         "-device ${GGML_SYCL_DEVICE_ARCH} -options '${_ggml_sycl_aot_ocloc_options}'")
+    if (GGML_SYCL_NATIVE_DP4A)
+        # The DPC++ translator defaults to an explicit SPIR-V extension allow-list.
+        # Packed integer dot builtins require SPV_KHR_integer_dot_product.
+        # Pass this to llvm-spirv for both per-source AOT compilation and device linking.
+        target_compile_options(
+            ggml-sycl PRIVATE
+            -Xspirv-translator
+            "-spirv-ext=+SPV_KHR_integer_dot_product"
+        )
+        target_link_options(
+            ggml-sycl PRIVATE
+            -Xspirv-translator
+            "-spirv-ext=+SPV_KHR_integer_dot_product"
+        )
+    endif()
     target_compile_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen

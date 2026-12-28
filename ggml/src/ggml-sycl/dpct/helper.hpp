@@ -13,6 +13,7 @@
 #ifndef GGML_SYCL_DPCT_HELPER_HPP
 #define GGML_SYCL_DPCT_HELPER_HPP
 
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -20,6 +21,18 @@
 #include <sycl/sycl.hpp>
 #include <sycl/half_type.hpp>
 #include <oneapi/mkl.hpp>
+
+// Direct SPIR-V integer-dot builtins. DPC++ uses the builtin names without
+// the "Op" instruction prefix. The packed 4x8 format operand is zero.
+// Keep declarations device-only; the host pass retains the scalar fallback.
+#if defined(GGML_SYCL_NATIVE_DP4A) && defined(__SYCL_DEVICE_ONLY__)
+extern SYCL_EXTERNAL int32_t __spirv_SDotKHR(
+    uint32_t a, uint32_t b, uint32_t packed_format) noexcept;
+extern SYCL_EXTERNAL uint32_t __spirv_UDotKHR(
+    uint32_t a, uint32_t b, uint32_t packed_format) noexcept;
+extern SYCL_EXTERNAL int32_t __spirv_SUDotKHR(
+    uint32_t a, uint32_t b, uint32_t packed_format) noexcept;
+#endif
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -1857,14 +1870,46 @@ namespace dpct
 
     template <typename T1, typename T2, typename T3>
     inline auto dp4a(T1 a, T2 b, T3 c) {
-      dot_product_acc_t<T1, T2> res = c;
-      auto va = extract_and_sign_or_zero_extend4(a);
-      auto vb = extract_and_sign_or_zero_extend4(b);
-      res += va[0] * vb[0];
-      res += va[1] * vb[1];
-      res += va[2] * vb[2];
-      res += va[3] * vb[3];
-      return res;
+      using acc_t = dot_product_acc_t<T1, T2>;
+
+#if defined(GGML_SYCL_NATIVE_DP4A) && defined(__SYCL_DEVICE_ONLY__)
+      if constexpr (std::is_integral_v<T1> && std::is_integral_v<T2> &&
+                    sizeof(T1) == sizeof(uint32_t) &&
+                    sizeof(T2) == sizeof(uint32_t)) {
+        const uint32_t a_bits = static_cast<uint32_t>(a);
+        const uint32_t b_bits = static_cast<uint32_t>(b);
+        uint32_t dot_bits;
+
+        if constexpr (std::is_unsigned_v<T1> && std::is_unsigned_v<T2>) {
+          dot_bits = __spirv_UDotKHR(a_bits, b_bits, 0u);
+        } else if constexpr (std::is_signed_v<T1> && std::is_signed_v<T2>) {
+          dot_bits = sycl::bit_cast<uint32_t>(
+              __spirv_SDotKHR(a_bits, b_bits, 0u));
+        } else if constexpr (std::is_signed_v<T1>) {
+          dot_bits = sycl::bit_cast<uint32_t>(
+              __spirv_SUDotKHR(a_bits, b_bits, 0u));
+        } else {
+          // OpSUDotKHR treats operand A as signed and operand B as unsigned.
+          // Swap operands to implement unsigned(T1) x signed(T2).
+          dot_bits = sycl::bit_cast<uint32_t>(
+              __spirv_SUDotKHR(b_bits, a_bits, 0u));
+        }
+
+        // Apply the accumulator with 32-bit wraparound, not saturation.
+        const uint32_t sum_bits = dot_bits + static_cast<uint32_t>(c);
+        return sycl::bit_cast<acc_t>(sum_bits);
+      } else
+#endif
+      {
+        acc_t res = c;
+        auto va = extract_and_sign_or_zero_extend4(a);
+        auto vb = extract_and_sign_or_zero_extend4(b);
+        res += va[0] * vb[0];
+        res += va[1] * vb[1];
+        res += va[2] * vb[2];
+        res += va[3] * vb[3];
+        return res;
+      }
     }
 
     struct sub_sat
