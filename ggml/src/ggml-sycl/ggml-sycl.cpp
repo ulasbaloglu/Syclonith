@@ -5405,10 +5405,8 @@ static void opt_for_fused_gemm_iq_soa(ggml_backend_sycl_context * ctx, const ggm
     }
 }
 
-// Restrict the upstream device-scheduled grouped GEMM to the well-tested Q4_K/Q5_K
-// multi-token prefill case. Single-token decode, MTP/small batches, weighted down-sum,
-// split buffers, non-F32 activations and every unsupported shape retain Syclonith's
-// existing dispatch unchanged.
+// The device scheduler and grouped GEMM validate the supported type, layout,
+// precision and shape. Unsupported cases retain the existing host fallback.
 static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_context & ctx,
                                                          const ggml_tensor * dst,
                                                          bool allow_reorder = true) {
@@ -5423,7 +5421,6 @@ static bool ggml_sycl_mul_mat_id_device_sched_supported(ggml_backend_sycl_contex
     if (src0 == nullptr || src1 == nullptr || ids == nullptr || src0->data == nullptr ||
         src1->data == nullptr || ids->data == nullptr || dst->data == nullptr ||
         ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
-        (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) ||
         src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         src1->ne[2] < 64 || ids->ne[1] != src1->ne[2] || ids->ne[0] <= 0 ||
         src0->ne[2] <= 0 || src1->ne[0] != src0->ne[0] || dst->ne[0] != src0->ne[1] ||
@@ -6817,7 +6814,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 });
             if (g_ggml_sycl_debug) {
                 GGML_LOG_INFO("SYCL MoE prefill: upstream device scheduler + grouped %s GEMM active (ESIMD mode %d)\n",
-                              src0->type == GGML_TYPE_Q4_K ? "Q4_K" : "Q5_K", g_ggml_sycl_mmid_esimd);
+                              ggml_type_name(src0->type), g_ggml_sycl_mmid_esimd);
             }
             return;
         }
