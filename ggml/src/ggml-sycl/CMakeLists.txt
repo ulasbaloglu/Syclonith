@@ -267,14 +267,10 @@ if (GGML_SYCL_DEVICE_ARCH)
     set(_ggml_sycl_aot_backend_options
         "-device ${GGML_SYCL_DEVICE_ARCH} -options '${_ggml_sycl_aot_ocloc_options}'")
     if (GGML_SYCL_NATIVE_DP4A)
-        # The DPC++ translator defaults to an explicit SPIR-V extension allow-list.
-        # Packed integer dot builtins require SPV_KHR_integer_dot_product.
-        # Pass this to llvm-spirv for both per-source AOT compilation and device linking.
-        target_compile_options(
-            ggml-sycl PRIVATE
-            -Xspirv-translator
-            "-spirv-ext=+SPV_KHR_integer_dot_product"
-        )
+        # The final SYCL device-link step invokes llvm-spirv on the linked
+        # device bitcode. Pass the extension directly to that translator.
+        # Keep this out of target_compile_options(): that also reaches ordinary
+        # host compilation and produces an unused-argument warning.
         target_link_options(
             ggml-sycl PRIVATE
             -Xspirv-translator
