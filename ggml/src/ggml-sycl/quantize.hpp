@@ -141,7 +141,7 @@ void quantize_row_q8_1_sycl(const float * x, void * vy, const int kx, const int 
     const std::size_t     local_range      = active_sgs * WARP_SIZE;
     const std::size_t     num_groups       = (num_quant_blocks + active_sgs - 1) / active_sgs;
     const std::size_t     global_range     = num_groups * local_range;
-    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    ggml_sycl_require_fp16(stream);
 
     stream->parallel_for(sycl::nd_range<1>({ global_range }, { local_range }),
                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {

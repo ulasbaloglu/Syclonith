@@ -278,6 +278,55 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     dnnl::engine    eng    = ctx.engine_dnnl(stream);
     dnnl::stream    strm   = ctx.stream_dnnl(stream);
 
+    const bool binds_kv = ggml_sycl_fattn_onednn_binds_kv(K, V);
+    auto elem_strides = [](const ggml_tensor * t) {
+        const int64_t s1 = (int64_t) (t->nb[1] / t->nb[0]);
+        const int64_t s2 = (int64_t) (t->nb[2] / t->nb[0]);
+        const int64_t s3 = (int64_t) (t->nb[3] / t->nb[0]);
+        // dims are {mb=1, Hkv, rep=1, seq, d}; the size-1 dims at 0 and 2 never advance an address.
+        return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
+    };
+    std::array<int64_t, 5> k_str{ Hkv * seq * d, seq * d, seq * d, d, 1 };
+    std::array<int64_t, 5> v_str = k_str;
+    if (binds_kv) {
+        k_str = elem_strides(K);
+        v_str = elem_strides(V);
+    }
+
+    // compile once per (device, shape, KV strides), reuse across layers/calls. Stride 2 always
+    // repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
+    static std::unordered_map<std::string, sdpa_partition> cache;
+    static std::mutex                                      cache_mutex;
+
+    char keyb[256];
+    // A compiled oneDNN partition is associated with the engine used to compile it.
+    // The cache is process-global, while engine_dnnl() is owned by each backend
+    // context. Include the native engine handle so a partition cannot be reused
+    // with a different backend context's engine on the same SYCL device.
+    snprintf(keyb, sizeof(keyb), "%p:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld",
+             static_cast<void *>(eng.get()), ggml_sycl_get_device(), (long long) H, (long long) Hkv,
+             (long long) q, (long long) seq, (long long) d, (long long) k_str[0], (long long) k_str[1],
+             (long long) k_str[3], (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
+
+    sdpa_partition * E_ptr = nullptr;
+    bool E_ok = false;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(keyb);
+        if (it == cache.end()) {
+            it = cache.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, k_str, v_str))
+                     .first;
+        }
+        E_ptr = &it->second;
+        E_ok  = E_ptr->ok;
+    }
+
+    if (!E_ok) {
+        // Skip Q/K/V staging once build_sdpa() or a prior execute() has failed for this key.
+        ggml_sycl_flash_attn_ext_tile(ctx, dst);
+        return;
+    }
+
     const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
 
     ggml_sycl_sdpa_stage = "Q conversion";
@@ -295,8 +344,6 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // Quantized and f32 KV still stage a dense copy -- the layout the k_str/v_str defaults describe.
     sycl::half * K_ptr = nullptr;
     sycl::half * V_ptr = nullptr;
-    std::array<int64_t, 5> k_str{ Hkv * seq * d, seq * d, seq * d, d, 1 };
-    std::array<int64_t, 5> v_str = k_str;
     std::optional<ggml_sycl_pool_alloc<sycl::half>> Kf_pool;
     std::optional<ggml_sycl_pool_alloc<sycl::half>> Vf_pool;
     // Helper: hand out reserved space, or fall back to the pool.
@@ -305,20 +352,10 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     auto stage_v = [&](size_t n) { if (extra.V_buffer_ptr) { return (sycl::half *) extra.V_buffer_ptr; }
                                   Vf_pool.emplace(ctx.pool(), n); return Vf_pool->get(); };
 
-    auto elem_strides = [](const ggml_tensor * t) {
-        const int64_t s1 = (int64_t) (t->nb[1] / t->nb[0]);
-        const int64_t s2 = (int64_t) (t->nb[2] / t->nb[0]);
-        const int64_t s3 = (int64_t) (t->nb[3] / t->nb[0]);
-        // dims are {mb=1, Hkv, rep=1, seq, d}; the size-1 dims at 0 and 2 never advance an address.
-        return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
-    };
-
     ggml_sycl_sdpa_stage = "K/V binding or staging";
-    if (ggml_sycl_fattn_onednn_binds_kv(K, V)) {
+    if (binds_kv) {
         K_ptr = (sycl::half *) K->data;
         V_ptr = (sycl::half *) V->data;
-        k_str = elem_strides(K);
-        v_str = elem_strides(V);
     } else if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
         K_ptr = stage_k((size_t) Hkv * seq * d);
         V_ptr = stage_v((size_t) Hkv * seq * d);
@@ -397,45 +434,7 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         outf_ptr = outf_pool->get();
     }
 
-    // compile once per (device, shape, KV strides), reuse across layers/calls. Stride 2 always
-    // repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
-
-    static std::unordered_map<std::string, sdpa_partition> cache;
-    static std::mutex                                      cache_mutex;
-
-    char keyb[256];
-
-    // A compiled oneDNN partition is associated with the engine used to compile it.
-    // The cache is process-global, while engine_dnnl() is owned by each backend
-    // context. Include the native engine handle so a partition cannot be reused
-    // with a different backend context's engine on the same SYCL device.
-    snprintf(keyb, sizeof(keyb), "%p:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld",
-             static_cast<void *>(eng.get()), ggml_sycl_get_device(), (long long) H, (long long) Hkv,
-             (long long) q, (long long) seq, (long long) d, (long long) k_str[0], (long long) k_str[1],
-             (long long) k_str[3], (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
-
-    sdpa_partition * E_ptr = nullptr;
-
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex);
-
-        auto it = cache.find(keyb);
-
-        if (it == cache.end()) {
-            it = cache.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, k_str, v_str))
-                     .first;
-        }
-
-        E_ptr = &it->second;
-    }
-
     sdpa_partition & E = *E_ptr;
-
-    if (!E.ok) {
-        // oneDNN can decline a shape or a stride set that _supported() never sees; build_sdpa warns per key.
-        ggml_sycl_flash_attn_ext_tile(ctx, dst);
-        return;
-    }
 
     auto id2ptr = [&](size_t r) -> void * {
         if (r == E.id_q)     return Qf_ptr;
@@ -452,7 +451,18 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     }
     tensor to(E.out, eng, outf_ptr);
     ggml_sycl_sdpa_stage = "compiled partition execute";
-    E.cp.execute(strm, ti, {to});
+    try {
+        E.cp.execute(strm, ti, {to});
+    } catch (const std::exception & e) {
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex);
+            E.ok = false;
+        }
+        GGML_LOG_WARN("%s: oneDNN SDPA execute failed (%s); tensors: %s; caching failure and falling back to TILE kernel\n",
+                      __func__, e.what(), ggml_sycl_sdpa_diag);
+        ggml_sycl_flash_attn_ext_tile(ctx, dst);
+        return;
+    }
 
     ggml_sycl_sdpa_stage = "output permutation";
     permute_sdpa_out_sycl(outf_ptr, (float *) dst->data, mb, H, q, d, stream);

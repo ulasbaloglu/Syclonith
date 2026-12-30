@@ -354,6 +354,7 @@ struct sycl_device_info {
     size_t  total_vram;
     sycl_hw_info hw_info;
     optimize_feature opt_feature;
+    bool    has_fp16;
     bool    usm_system_support; // support for USM system allocations
 #ifdef GGML_SYCL_GRAPH
     bool    graph_support;        // command graphs can be recorded and replayed
@@ -376,6 +377,15 @@ struct ggml_sycl_device_info {
 };
 
 ggml_sycl_device_info & ggml_sycl_info();
+
+static inline void ggml_sycl_require_fp16(dpct::queue_ptr stream) {
+    const int dev_id = ggml_sycl_get_device();
+    const auto & info = ggml_sycl_info();
+    if (dev_id >= 0 && dev_id < info.device_count && info.devices[dev_id].has_fp16) {
+        return;
+    }
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+}
 
 static inline bool ggml_sycl_xmx_enabled(int device) {
     return g_ggml_sycl_enable_xmx_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);

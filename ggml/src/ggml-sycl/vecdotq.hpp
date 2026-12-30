@@ -1572,15 +1572,16 @@ vec_dot_iq2_xxs_q8_1(const void *__restrict__ vbq,
     const int8_t   * q8 = bq8_1[ib32].qs;
     const uint32_t aux32 = q2[2] | (q2[3] << 16);
 #if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A
+    GGML_UNUSED(ksigns_iq2xs);
     GGML_UNUSED(kmask_iq2xs); // the packed sign byte replaces per-element mask tests
     // Each IQ2_XXS grid entry contains eight codebook magnitudes packed as bytes. Expand
     // the two four-byte sign nibbles to signed-byte masks, then accumulate
     // the original Q8_1 bytes with DP4A. Keep the four codebook groups in
     // independent partial sums to avoid a long serial dependency chain.
-    const uint8_t sign0 = ksigns_iq2xs[(aux32 >>  0) & 127];
-    const uint8_t sign1 = ksigns_iq2xs[(aux32 >>  7) & 127];
-    const uint8_t sign2 = ksigns_iq2xs[(aux32 >> 14) & 127];
-    const uint8_t sign3 = ksigns_iq2xs[(aux32 >> 21) & 127];
+    const uint32_t sign0 = iq_sign_bits(aux32 >>  0);
+    const uint32_t sign1 = iq_sign_bits(aux32 >>  7);
+    const uint32_t sign2 = iq_sign_bits(aux32 >> 14);
+    const uint32_t sign3 = iq_sign_bits(aux32 >> 21);
 
     const uint64_t grid0 = iq2xxs_grid[aux8[0]];
     const uint64_t grid1 = iq2xxs_grid[aux8[1]];
@@ -1727,11 +1728,9 @@ vec_dot_iq2_s_q8_1(const void *__restrict__ vbq,
             iq2s_grid + (bq2->qs[4 * ib32 + l] | ((bq2->qh[ib32] << (8 - 2 * l)) & 0x300)));
         const uint32_t signs0 = iq_sign_mask(signs[l] & 0xf);
         const uint32_t signs1 = iq_sign_mask(signs[l] >> 4);
-        // Keep byte-wise negation to avoid cross-byte borrow in packed values.
-        const int grid_l = dpct::vectorized_binary<sycl::uchar4>(
-            grid[0] ^ signs0, signs0, std::minus<>());
-        const int grid_h = dpct::vectorized_binary<sycl::uchar4>(
-            grid[1] ^ signs1, signs1, std::minus<>());
+        // iq2s_grid bytes are only 8, 25, or 43 (never 0), so packed +1 cannot carry across bytes.
+        const int grid_l = (grid[0] ^ signs0) + (signs0 & 0x01010101);
+        const int grid_h = (grid[1] ^ signs1) + (signs1 & 0x01010101);
         sumi1_l = dpct::dp4a(grid_l, q8_words[2 * l + 0], sumi1_l);
         sumi1_h = dpct::dp4a(grid_h, q8_words[2 * l + 1], sumi1_h);
     }
@@ -1741,10 +1740,8 @@ vec_dot_iq2_s_q8_1(const void *__restrict__ vbq,
             iq2s_grid + (bq2->qs[4 * ib32 + l] | ((bq2->qh[ib32] << (8 - 2 * l)) & 0x300)));
         const uint32_t signs0 = iq_sign_mask(signs[l] & 0xf);
         const uint32_t signs1 = iq_sign_mask(signs[l] >> 4);
-        const int grid_l = dpct::vectorized_binary<sycl::uchar4>(
-            grid[0] ^ signs0, signs0, std::minus<>());
-        const int grid_h = dpct::vectorized_binary<sycl::uchar4>(
-            grid[1] ^ signs1, signs1, std::minus<>());
+        const int grid_l = (grid[0] ^ signs0) + (signs0 & 0x01010101);
+        const int grid_h = (grid[1] ^ signs1) + (signs1 & 0x01010101);
         sumi2_l = dpct::dp4a(grid_l, q8_words[2 * l + 0], sumi2_l);
         sumi2_h = dpct::dp4a(grid_h, q8_words[2 * l + 1], sumi2_h);
     }
@@ -2087,15 +2084,15 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ2_S> {
         const uint32_t sg30 = iq_sign_mask(signs[3] & 0xf);
         const uint32_t sg31 = iq_sign_mask(signs[3] >> 4);
 
-        // Keep byte-wise negation to avoid cross-byte borrow in packed values.
-        const int w00 = dpct::vectorized_binary<sycl::uchar4>(grid0[0] ^ sg00, sg00, std::minus<>());
-        const int w01 = dpct::vectorized_binary<sycl::uchar4>(grid0[1] ^ sg01, sg01, std::minus<>());
-        const int w10 = dpct::vectorized_binary<sycl::uchar4>(grid1[0] ^ sg10, sg10, std::minus<>());
-        const int w11 = dpct::vectorized_binary<sycl::uchar4>(grid1[1] ^ sg11, sg11, std::minus<>());
-        const int w20 = dpct::vectorized_binary<sycl::uchar4>(grid2[0] ^ sg20, sg20, std::minus<>());
-        const int w21 = dpct::vectorized_binary<sycl::uchar4>(grid2[1] ^ sg21, sg21, std::minus<>());
-        const int w30 = dpct::vectorized_binary<sycl::uchar4>(grid3[0] ^ sg30, sg30, std::minus<>());
-        const int w31 = dpct::vectorized_binary<sycl::uchar4>(grid3[1] ^ sg31, sg31, std::minus<>());
+        // iq2s_grid bytes are only 8, 25, or 43 (never 0), so packed +1 cannot carry across bytes.
+        const int w00 = (grid0[0] ^ sg00) + (sg00 & 0x01010101);
+        const int w01 = (grid0[1] ^ sg01) + (sg01 & 0x01010101);
+        const int w10 = (grid1[0] ^ sg10) + (sg10 & 0x01010101);
+        const int w11 = (grid1[1] ^ sg11) + (sg11 & 0x01010101);
+        const int w20 = (grid2[0] ^ sg20) + (sg20 & 0x01010101);
+        const int w21 = (grid2[1] ^ sg21) + (sg21 & 0x01010101);
+        const int w30 = (grid3[0] ^ sg30) + (sg30 & 0x01010101);
+        const int w31 = (grid3[1] ^ sg31) + (sg31 & 0x01010101);
 
         // Four interleaved accumulators trade some DP4A ILP for fewer live partials.
         int acc0 = dpct::dp4a(w00, q8_words[0], 0);

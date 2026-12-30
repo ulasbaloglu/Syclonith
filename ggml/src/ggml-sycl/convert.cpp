@@ -350,7 +350,7 @@ static void dequantize_row_iq_sycl(const int64_t nb, dpct::queue_ptr stream, F f
     if (nb <= 0) {
         return;
     }
-    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    ggml_sycl_require_fp16(stream);
     constexpr int64_t threads_per_block = 32;
     constexpr int64_t blocks_per_wg     = 4;
     const int64_t     active_blocks     = blocks_per_wg < nb ? blocks_per_wg : nb;
@@ -620,7 +620,7 @@ template <typename src_t, typename dst_t>
 static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restrict__ y,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
-    dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+    ggml_sycl_require_fp16(queue);
 
     sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(ne00, SYCL_DEQUANTIZE_BLOCK_SIZE));
 

@@ -311,6 +311,7 @@ static ggml_sycl_device_info ggml_sycl_init() {
 #endif
         info.devices[i].smpbo = prop.get_local_mem_size();
         info.devices[i].warp_size = WARP_SIZE;
+        info.devices[i].has_fp16 = device.has(sycl::aspect::fp16);
         info.devices[i].usm_system_support = device.has(sycl::aspect::usm_system_allocations);
 
 #ifdef GGML_SYCL_GRAPH
@@ -6831,6 +6832,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             }
             return;
         }
+        // Fail loudly on predicate drift instead of falling into the host-wait path inside a recorded graph.
+        GGML_ABORT("device-scheduled grouped GEMM declined an admitted node");
     }
 #endif
 
