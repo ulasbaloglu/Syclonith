@@ -42,7 +42,7 @@ Actual hardware compatibility and performance depend on the GPU architecture, ke
 
 ## Current development status
 
-Syclonith is under active development. The backend status below reflects the re-audit in [docs/backend/SYCL-plan.md](docs/backend/SYCL-plan.md) at commit `571d4eb27`.
+Syclonith is under active development. The backend status below reflects [docs/backend/SYCL-plan.md](docs/backend/SYCL-plan.md) (baseline audit `571d4eb27`, updated through `7559f24e5`).
 
 Status tags: **Done** = landed in tree (Arc 140T validation still pending unless marked *HW-checked*); **Partial** = some sub-items landed; **Re-implement** = earlier attempt reverted; **Not started** = open work.
 
@@ -52,15 +52,18 @@ Status tags: **Done** = landed in tree (Arc 140T validation still pending unless
 | `IQ3_XXS` / `IQ3_S` MoE SoA reorder | Done (*HW-checked*) | Output verified on a real model; `test-backend-ops -o MUL_MAT_ID` still pending. |
 | Device-scheduled grouped ESIMD MoE prefill | Partial | Enabled for non-sum `ne12 >= 64` across grouped-GEMM formats; `UNBOUNDED` row mode is off by default, and `is_sum`/GLU/`ReLU^2` epilogues plus fused zeroing remain open. |
 | Duplicate `joint_matrix` cleanup & `fg_esimd_remap` | Done (validation pending) | Dead `fused-gemm-device.cpp` duplicates removed; host-sorted grouped GEMM now remaps to ESIMD. |
-| `Q8_1` activation quantisation | Partial | 8-subgroup (`128`-thread) work-groups and hoisted `inv_d` multiply landed. Per-call capability check removal and graph-level sibling memoisation remain open. |
-| Coalesced `IQ2`/`IQ3` `to_fp16` dequantisation | Done | Contiguous vector stores, `popcount` signs, and 128-thread work-groups landed. |
+| `Q8_1` activation quantisation | Partial | 8-subgroup (`128`-thread) work-groups, hoisted `inv_d` multiply, and per-device cached `has_fp16` check (`554bb44c4`) landed. Graph-level sibling memoisation remains open. |
+| Coalesced `IQ2`/`IQ3` `to_fp16` dequantisation | Done | Contiguous vector stores, `popcount` signs, 128-thread work-groups, and per-device `has_fp16` check landed. |
 | oneDNN GEMM primitive cache | Done | Context-owned `dnnl::matmul` cache (512-entry cap, cleared when full). |
+| oneDNN SDPA execute-failure cache | Done (root cause open) | `554bb44c4` checks cache before `Q`/`K`/`V` staging, caches `E.ok = false` on execute failure, and logs once before falling back to `TILE`. Bounding/bucketing the cache and root-causing the `arl-h` failure remain open. |
+| Device-sched decline `GGML_ABORT` guard | Done | `554bb44c4` fails loudly if `ggml_sycl_grouped_dequant_gemm_device()` declines an admitted node. |
 | Native packed DP4A (`GGML_SYCL_NATIVE_DP4A`) | Partial | Default `ON` for `arl-h` AOT (`SPV_KHR_integer_dot_product`); builds on `arl-h`. IGC ISA verification and `ON`/`OFF` A/B runs remain open. |
-| IQ dot micro-kernels | Partial | 4-accumulator `IQ2_XXS`/`IQ3_XXS` dots, `IQ2_XS`/`IQ2_S` partials, and `IQ2_S` sign mask landed. `IQ2_S` carry-free negation, non-reordered `IQ2_XXS` sign bits, and 32/64-bit SoA loads remain open. |
+| IQ dot micro-kernels | Partial | 4-accumulator `IQ2_XXS`/`IQ3_XXS` dots, `IQ2_XS`/`IQ2_S` partials, and `IQ2_S` sign mask landed. `IQ2_S` carry-free negation and non-reordered `IQ2_XXS` `iq_sign_bits()` were **reverted** (`7559f24e5`) after regressing TG/PP on `IQ2_XXS`/`IQ2_XS` models (`Q5_K` unaffected). |
+| `IQ2`/`IQ3` multi-col `shared_weights` (`N=2..8`) | Done (validation pending) | Specialised `reorder_vec_dot_shared_weights` (`load()` + `dot()`) for `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` so speculative verification unpacks weights/codebooks once across columns (`N=1` paths untouched). |
 | Upstream SYCL fixes synced | Done | Synced `PR #35865` (same-device memcpy), `PR #35355` (FA mask scan), `PR #35708` (`SOFT_MAX` local memory), and `PR #35253` (contiguous `CONCAT`). |
 | `GGML_TYPE_IQ3_K` / `GGML_TYPE_IQ3_KS` | Not started | Not yet supported in `ggml-sycl`. |
 | Quantised KV caches & FA tuning | Not started | `Q8_0`/`Q4_0` GQA `VEC` vs `TILE` evaluation on `arl-h`, `IQ4_NL`/`BF16` FA support, fused `ROPE+VIEW+SET_ROWS` for quantised/BF16 KV, and SG=8 `fattn-dpas`. |
-| Long-context DSA & oneDNN SDPA | Not started | Cache/log-once for SDPA execute failures, bounded/bucketed SDPA cache, NemoChonk `n_kv_max` hint for sparse FA, and indexer/selection fusion. |
+| Long-context DSA & oneDNN SDPA | Not started | Bounded/bucketed SDPA cache, SDPA execute root cause, NemoChonk `n_kv_max` hint for sparse FA, and indexer/selection fusion (SDPA execute-failure caching landed in `554bb44c4`). |
 | `pack_b` tile-transpose rewrite | Re-implement | Earlier rewrite reverted (`ba1e7ec69`) as slower on Arc 140T; profile `pack_b` share first. |
 | Per-TU GRF splitting (`128` vs `256` GRF) | Re-implement | Earlier per-kernel `grf_size` attempt reverted (`915eaf820`); CMake `OBJECT`-library split not started. |
 | Inkling 2 Mini support | In progress | Active branch work. |
