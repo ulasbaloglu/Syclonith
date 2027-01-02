@@ -380,6 +380,14 @@ template <ggml_type T> struct reorder_vec_dot_shared_weights {
     static constexpr bool value = false;
 };
 
+template <> struct reorder_vec_dot_shared_weights<GGML_TYPE_Q2_K> {
+    static constexpr bool value = true;
+};
+
+template <> struct reorder_vec_dot_shared_weights<GGML_TYPE_Q3_K> {
+    static constexpr bool value = true;
+};
+
 template <> struct reorder_vec_dot_shared_weights<GGML_TYPE_Q4_K> {
     static constexpr bool value = true;
 };
@@ -543,6 +551,58 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q2_K> {
     using q2_k_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q2_K>;
     using q2_k_traits = typename q2_k_block::traits;
 
+    struct weights {
+        int        v;
+        uint8_t    sc[QR2_K];
+        ggml_half2 dm;
+        int        bq8_offset;
+    };
+
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                        const std::pair<int, int> d_offset, const int & iqs) {
+        const uint8_t *    base   = static_cast<const uint8_t *>(vbq);
+        const uint8_t *    qs     = base + ibx_offset.first;
+        const uint8_t *    scales = base + d_offset.first;
+        const ggml_half2 * dm     = reinterpret_cast<const ggml_half2 *>(base + d_offset.second);
+
+        const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1 / 2);
+
+        weights w;
+        w.v          = get_int_from_uint8_aligned(qs, iqs);
+        w.dm         = *dm;
+        w.bq8_offset = QR2_K * (iqs / QI8_1);
+#pragma unroll
+        for (int i = 0; i < QR2_K; ++i) {
+            w.sc[i] = scales[scale_offset + 2 * i];
+        }
+        return w;
+    }
+
+    __dpct_inline__ static float dot(const weights & wx, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+
+#pragma unroll
+        for (int i = 0; i < QR2_K; ++i) {
+            const int8_t * quant_base_ptr = q8_1_quant_ptr + (wx.bq8_offset + i) * QK8_1;
+            const int      u              = get_int_from_int8_aligned(quant_base_ptr, iqs % QI8_1);
+            const float    d8             = (*(q8_1_ds + wx.bq8_offset + i))[0];
+            const int      sc             = wx.sc[i];
+            const int      vi             = (wx.v >> (2 * i)) & 0x03030303;
+
+            sumf_d += d8 * (dpct::dp4a(vi, u, 0) * (sc & 0xF));
+
+            int m = sc >> 4;
+            m |= m << 8;
+            m |= m << 16;
+            sumf_m += d8 * dpct::dp4a(m, u, 0);
+        }
+
+        const sycl::float2 dm2f = wx.dm.convert<float, sycl::rounding_mode::automatic>();
+        return dm2f.x() * sumf_d - dm2f.y() * sumf_m;
+    }
+
     __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
                                      const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
@@ -575,6 +635,63 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q3_K> {
 
     using q3_k_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q3_K>;
     using q3_k_traits = typename q3_k_block::traits;
+
+    struct weights {
+        int    vl;
+        int    vh;
+        int8_t sc[QR3_K];
+        float  d;
+        int    bq8_offset;
+    };
+
+    __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                        const std::pair<int, int> d_offset, const int & iqs) {
+        const uint8_t * base   = static_cast<const uint8_t *>(vbq);
+        const uint8_t * qs     = base + ibx_offset.first;
+        const uint8_t * hmask  = base + ibx_offset.second;
+        const uint8_t * scales = base + d_offset.first;
+        const ggml_half d      = *reinterpret_cast<const ggml_half *>(base + d_offset.second);
+
+        const int bq8_offset   = QR3_K * (iqs / (QI3_K / 2));
+        const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1 / 2);
+
+        weights w;
+        w.vl         = get_int_from_uint8(qs, iqs);
+        w.vh         = ~get_int_from_uint8(hmask, iqs % (QI3_K / 2)) >> bq8_offset;
+        w.d          = static_cast<float>(d);
+        w.bq8_offset = bq8_offset;
+#pragma unroll
+        for (int i = 0; i < QR3_K; ++i) {
+            const int isc           = scale_offset + 2 * i;
+            const int isc_low       = isc % (QK_K / 32);
+            const int sc_shift_low  = 4 * (isc / (QK_K / 32));
+            const int sc_low        = (scales[isc_low] >> sc_shift_low) & 0xF;
+            const int isc_high      = isc % (QK_K / 64);
+            const int sc_shift_high = 2 * (isc / (QK_K / 64));
+            const int sc_high       = ((scales[(QK_K / 32) + isc_high] >> sc_shift_high) & 3) << 4;
+            w.sc[i]                 = static_cast<int8_t>((sc_low | sc_high) - 32);
+        }
+        return w;
+    }
+
+    __dpct_inline__ static float dot(const weights & wx, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        float sumf = 0.0f;
+
+#pragma unroll
+        for (int i = 0; i < QR3_K; ++i) {
+            const int8_t * quant_base_ptr = q8_1_quant_ptr + (wx.bq8_offset + i) * QK8_1;
+            const int      u              = get_int_from_int8_aligned(quant_base_ptr, iqs % QI8_1);
+            const float    d8             = (*(q8_1_ds + wx.bq8_offset + i))[0];
+            const int      vil            = (wx.vl >> (2 * i)) & 0x03030303;
+            const int      vih            = ((wx.vh >> i) << 2) & 0x04040404;
+            const int      vi             = dpct::vectorized_binary<sycl::char4>(vil, vih, dpct::sub_sat());
+
+            sumf += d8 * (dpct::dp4a(vi, u, 0) * static_cast<int>(wx.sc[i]));
+        }
+
+        return wx.d * sumf;
+    }
 
     __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
                                      const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
