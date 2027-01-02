@@ -388,6 +388,10 @@ template <> struct reorder_vec_dot_shared_weights<GGML_TYPE_Q5_K> {
     static constexpr bool value = true;
 };
 
+template <> struct reorder_vec_dot_shared_weights<GGML_TYPE_Q6_K> {
+    static constexpr bool value = true;
+};
+
 template <> struct reorder_vec_dot_shared_weights<GGML_TYPE_IQ2_XXS> {
     static constexpr bool value = true;
 };
@@ -858,6 +862,11 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q6_K> {
     __dpct_inline__ static float apply(const weights & w, const activations & a) {
         return vec_dot_q6_K_q8_1_impl_mmvq_scalar(
             w.vl, w.vh, a.u0, a.u1, w.sc0, w.sc1, w.d, a.d80, a.d81);
+    }
+
+    __dpct_inline__ static float dot(const weights & wx, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        return apply(wx, load_activations(q8_1_quant_ptr, q8_1_ds, iqs));
     }
 
     __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
